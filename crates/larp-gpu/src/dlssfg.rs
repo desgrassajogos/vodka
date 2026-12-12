@@ -665,11 +665,17 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
+    // (Empty unless LARP_KEEP_SHADER_RESOURCE=1.)
+    let (mut to_copy, mut back_from_copy) = crate::barriers::bracket_in_list(list, d.depth);
+    let (vectors_there, vectors_back) = crate::barriers::bracket_in_list(list, d.vectors);
+    to_copy.extend(vectors_there);
+    back_from_copy.extend(vectors_back);
     // SAFETY: an open host list; the title's two textures in the layouts
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -680,6 +686,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+        crate::barriers::record_textures(&list.list, &back_from_copy);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);

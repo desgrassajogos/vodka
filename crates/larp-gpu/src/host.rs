@@ -12487,6 +12487,27 @@ impl HostList {
         crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
     }
 
+    /// [`HostList::layout_of_now`] for a copy of the layer's that reads the
+    /// subresource inside this list. A submitted layout that is written in is
+    /// stale (a list not yet submitted moved the texture on to a read):
+    /// `fallback` stands for it. This list's own entries apply over either.
+    pub(crate) fn layout_for_read_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        subresource: u32,
+        fallback: u32,
+    ) -> u32 {
+        let initial = copy
+            .layout_of(subresource)
+            .filter(|&l| crate::barriers::is_read_layout(l))
+            .unwrap_or(fallback);
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
+            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
+        });
+        crate::barriers::resolve_subresource_layout(copy.shape(), initial, relevant, subresource).unwrap_or(initial)
+    }
+
     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
     /// is about to be used in this list in a way that needs legacy state
     /// `wanted`: moved there from the state the list has it in, its resting

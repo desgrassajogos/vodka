@@ -47,6 +47,11 @@
 //!   generation's copies of the upscaler's inputs, a cast view's copy),
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
 //!   does not know the layout a texture has at its start.
+//!   With `LARP_KEEP_SHADER_RESOURCE=1` (off by default) SHADER_RESOURCE
+//!   keeps the title's layout, access and sync, so the card need not undo
+//!   its compression of the texture; the layer's two copies that read such
+//!   a texture inside a title list (frame generation's inputs and alias
+//!   copies) move it to COPY_SOURCE and back ([`bracket_in_list`]).
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
 //!   the common layout with any access: the layer reads the frame from it
 //!   there (`crate::host` `present`).
@@ -246,6 +251,11 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_for_keep(layout, access, sync, depth_unordered, keep_shader_resource())
+}
+
+/// [`side`] with `LARP_KEEP_SHADER_RESOURCE` given (`keep`).
+fn side_for_keep(layout: u32, access: u32, sync: u32, depth_unordered: bool, keep: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -258,6 +268,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
+        LAYOUT_SHADER_RESOURCE if keep => (layout, access, sync),
         LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
@@ -393,6 +404,61 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Whether `LARP_KEEP_SHADER_RESOURCE` asks for it: only `1` does.
+fn keep_shader_resource_setting(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("1"))
+}
+
+/// Whether title textures stay in SHADER_RESOURCE (the module's notes).
+/// Off unless `LARP_KEEP_SHADER_RESOURCE=1`.
+pub(crate) fn keep_shader_resource() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = keep_shader_resource_setting(std::env::var("LARP_KEEP_SHADER_RESOURCE").ok().as_deref());
+        if on {
+            tracing::info!("barriers: shader-read textures keep SHADER_RESOURCE (LARP_KEEP_SHADER_RESOURCE=1)");
+        }
+        on
+    })
+}
+
+/// Whether `layout` is one a texture is only read in (or the common one).
+pub(crate) fn is_read_layout(layout: u32) -> bool {
+    matches!(layout, 0 | 1 | 5 | 6 | 7 | 9 | 11 | 18 | 19 | 21 | 22)
+}
+
+/// The texture barriers that take title texture `resource` to COPY_SOURCE
+/// and back around a copy of the layer's that reads it inside title list
+/// `list`. None with [`keep_shader_resource`] off (every layout a shader
+/// reads in then holds a copy's read already), for a texture of the layer's
+/// own, and for a subresource whose layout holds the read.
+pub(crate) fn bracket_in_list(list: &HostList, resource: crate::object::This) -> (Vec<Texture>, Vec<Texture>) {
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    if !keep_shader_resource() {
+        return (there, back);
+    }
+    let Some((copy, _)) = crate::resource::host_side(resource) else {
+        return (there, back);
+    };
+    if copy.rest().is_some() {
+        return (there, back);
+    }
+    let [mips, slices, planes] = copy.shape();
+    for sub in 0..mips * slices * planes {
+        let layout = list.layout_for_read_copy(&copy, sub, LAYOUT_SHADER_RESOURCE);
+        if holds(layout, ACCESS_COPY_SOURCE) {
+            continue;
+        }
+        let [to, from] = around(&copy.texture, [sub, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE);
+        there.push(to);
+        back.push(from);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -456,6 +522,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
+        0x40 | 0x80 | 0xc0 if keep_shader_resource() => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
@@ -2088,7 +2155,8 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
+        // (GENERIC_READ on the host unless kept, [`side`].)
+        6 if keep_shader_resource() => SHADER,
         6 => SHADER | 0x800,
         7 => 0x800,
         8 => 0x400,
@@ -3179,5 +3247,27 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn keep_shader_resource_changes_only_that_layout_and_only_when_asked() {
+        for value in [None, Some(""), Some("0"), Some("on"), Some("true")] {
+            assert!(!keep_shader_resource_setting(value), "{value:?}");
+        }
+        assert!(keep_shader_resource_setting(Some(" 1 ")));
+        let srv = (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING);
+        assert_eq!(side_for_keep(srv.0, srv.1, srv.2, false, true), srv);
+        assert_eq!(
+            side_for_keep(srv.0, srv.1, srv.2, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
+        );
+        for layout in [LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS, LAYOUT_DISPLAYED] {
+            assert_eq!(
+                side_for_keep(layout, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+                side_for_keep(layout, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, false),
+            );
+        }
+        assert!(!holds(LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE));
+        assert!(is_read_layout(LAYOUT_SHADER_RESOURCE) && !is_read_layout(LAYOUT_RENDER_TARGET));
     }
 }

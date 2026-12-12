@@ -296,6 +296,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    // (Empty unless LARP_KEEP_SHADER_RESOURCE=1.)
+    let (to_copy, back_from_copy) = crate::barriers::bracket_in_list(list, source);
     let through = match plan.as_ref() {
         AliasPlan::Direct => {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
@@ -304,7 +306,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
-            unsafe { list.list.CopyResource(to, from) };
+            unsafe {
+                crate::barriers::record_textures(&list.list, &to_copy);
+                list.list.CopyResource(to, from);
+                crate::barriers::record_textures(&list.list, &back_from_copy);
+            }
             return true;
         }
         AliasPlan::Through(through) => {
@@ -372,12 +378,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: an open list and live resources; the buffer is as big as
     // the footprints and rests in the common state between copies.
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
+        crate::barriers::record_textures(&list.list, &back_from_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {
