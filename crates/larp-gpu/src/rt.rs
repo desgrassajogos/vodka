@@ -734,9 +734,13 @@ const C_SCRATCH_UNALIGNED: usize = 51;
 /// Updates of a structure whose update before left another compacted size than its full
 /// build's ([`Structure::resized`]).
 const C_UPDATE_RESIZED: usize = 52;
+/// Updates that kept the decoded index buffer of the build they update ([`Kept`]).
+const C_DECODES_KEPT: usize = 53;
+/// Updates of a compacted or compactable structure that skipped writing a compacted size.
+const C_UPDATE_UNSIZED: usize = 54;
 /// Refusals of a build by [`Refusal`], from here; then prebuilds answered 0, by [`Refusal`],
 /// from [`C_PREBUILD_ZERO`].
-const C_REFUSED: usize = 53;
+const C_REFUSED: usize = 55;
 /// Structure buffers made before streamed memory's range was reserved that meet it
 /// ([`window_opened`]; a total, not a count since the last report).
 static MET_AT_OPEN: AtomicU64 = AtomicU64::new(0);
@@ -889,6 +893,38 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// An updatable bottom level: its decoded index buffers, kept for updates of the same
+    /// geometry ([`Kept`]).
+    indices: Option<Arc<Kept>>,
+}
+
+/// Decoded packed index buffers of an updatable bottom level, kept so subsequent updates with
+/// matching geometry counts and corner-swap flags can reuse them without re-decoding.
+struct Kept {
+    resource: ID3D12Resource,
+    /// `(geometry_index, gpu_address, triangles, corner_swap)`.
+    at: Vec<(usize, u64, u32, bool)>,
+}
+
+// SAFETY: `ID3D12Resource` is thread-safe (`Send + Sync` in D3D12) and `at` is immutable.
+unsafe impl Send for Kept {}
+// SAFETY: same as `Send`.
+unsafe impl Sync for Kept {}
+
+impl Kept {
+    fn takes(&self, decodes: &[(usize, (u64, u64), u32, bool, u32)]) -> bool {
+        same_decodes(
+            self.at.iter().map(|&(g, _, t, s)| (g, t, s)),
+            decodes.iter().map(|&(g, _, t, s, _)| (g, t, s)),
+        )
+    }
+}
+
+fn same_decodes(
+    kept: impl ExactSizeIterator<Item = (usize, u32, bool)>,
+    decodes: impl ExactSizeIterator<Item = (usize, u32, bool)>,
+) -> bool {
+    kept.len() == decodes.len() && kept.zip(decodes).all(|(a, b)| a == b)
 }
 
 impl Structure {
@@ -2285,6 +2321,9 @@ struct Job {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
+    /// Bottom level: kept decoded index buffers reused from a standing structure or allocated for
+    /// this `ALLOW_UPDATE` build.
+    kept: Option<Arc<Kept>>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -2625,7 +2664,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             C[C_COMPACTED_FROM].fetch_add(from.size, Ordering::Relaxed);
             C[C_COMPACTED_TO].fetch_add(n, Ordering::Relaxed);
         }
-        let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
+        let (from_resource, from_span, from_indices) = (from.resource.clone(), from.span.clone(), from.indices.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
@@ -2728,6 +2767,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                indices: from_indices,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -2769,6 +2809,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
+        kept: None,
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
@@ -3496,18 +3537,102 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
+    // Reuse kept decoded index buffers on updates whose geometry counts and corner-swap flags match.
+    {
+        let m = map_read();
+        if let Some(m) = m.as_ref() {
+            for job in &mut jobs {
+                if job.flags & 0x20 != 0
+                    && !job.top
+                    && !job.decodes.is_empty()
+                    && let Some(k) = m.get(&job.dest).and_then(|s| s.indices.as_ref())
+                    && k.takes(&job.decodes)
+                {
+                    for &(g, at, _, _) in &k.at {
+                        job.geometries[g].Anonymous.Triangles.IndexBuffer = at;
+                    }
+                    l.keep(&k.resource);
+                    job.kept = Some(k.clone());
+                    job.decodes.clear();
+                    C[C_DECODES_KEPT].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+    let kept_decoded: u64 = jobs
+        .iter()
+        .filter(|j| j.flags & 0x1 != 0 && !j.top && !j.decodes.is_empty())
+        .flat_map(|j| j.decodes.iter().map(|d| decoded_indices(d.2)))
+        .sum();
     // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
     // the call.
     let decoded: u64 = jobs
         .iter()
         .flat_map(|j| {
-            let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
-            indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
+            let indices = if j.flags & 0x1 != 0 && !j.top {
+                None
+            } else {
+                Some(j.decodes.iter().map(|d| decoded_indices(d.2)))
+            };
+            indices
+                .into_iter()
+                .flatten()
+                .chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
         })
         .sum();
     let mut passes = false;
+    let mut decode_bound = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     let mut instances_prepared = InstanceBatch::default();
+    if kept_decoded > 0
+        && let Some(kept_out) =
+            buffer(kept_decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing kept decoded indices")
+    {
+        // SAFETY: an open list and a live buffer.
+        let kept_base = unsafe {
+            l.list.ResourceBarrier(&[resource_uav_barrier(&kept_out)]);
+            kept_out.GetGPUVirtualAddress()
+        };
+        let mut kept_at = 0u64;
+        ready.decode.bind(l);
+        decode_bound = true;
+        for job in &mut jobs {
+            if job.flags & 0x1 == 0 || job.top || job.decodes.is_empty() {
+                continue;
+            }
+            let mut at_vec = Vec::with_capacity(job.decodes.len());
+            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
+                // SAFETY: an open list, live buffers (the copy is held by the list).
+                unsafe {
+                    let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                    l.list.SetComputeRootShaderResourceView(1, source);
+                    l.list.SetComputeRootUnorderedAccessView(2, kept_base + kept_at);
+                    l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                    job.geometries[g].Anonymous.Triangles.IndexBuffer = kept_base + kept_at;
+                }
+                at_vec.push((g, kept_base + kept_at, triangles, swap));
+                kept_at += decoded_indices(triangles);
+                C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+            }
+            job.kept = Some(Arc::new(Kept {
+                resource: kept_out.clone(),
+                at: at_vec,
+            }));
+            job.decodes.clear();
+        }
+        passes = true;
+        written.push(kept_out);
+    } else if kept_decoded > 0 {
+        jobs.retain(|j| {
+            if j.flags & 0x1 == 0 || j.top || j.decodes.is_empty() {
+                return true;
+            }
+            map().as_mut().and_then(|m| gone(m, j.dest));
+            false
+        });
+    }
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
@@ -3519,7 +3644,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             out.GetGPUVirtualAddress()
         };
         let mut at = 0u64;
-        if jobs.iter().any(|j| !j.decodes.is_empty()) {
+        if !decode_bound && jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
         for job in &mut jobs {
@@ -3697,6 +3822,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     s.lease.clone(),
                     s.build_flags,
                     s.geom_sig,
+                    s.compactable,
                 )
             });
             let mut flags = job.flags;
@@ -3721,7 +3847,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             // Keep the driver allocation outside the structure map's write lock.
-            let post_for_job = compaction_buffer(&post, flags, || post_build(max_slots));
+            let post_for_job = if takes_size(flags, mapped.as_ref().map(|s| s.8), !job.posts.is_empty()) {
+                compaction_buffer(&post, flags, || post_build(max_slots))
+            } else {
+                if updating && mapped.as_ref().is_some_and(|s| s.8) {
+                    C[C_UPDATE_UNSIZED].fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            };
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
             // structure the same bytes; an update is in place there. A rehydrate's (a prebuilt
@@ -3872,6 +4005,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compactable: stored_compactable,
                     compacted,
                     updated,
+                    indices: job.kept.clone(),
                 },
             );
             descs.push((
@@ -5791,7 +5925,8 @@ pub(crate) fn report(frames: f64) {
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
              ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}; updates of a structure whose update \
-             before left another compacted size than its build's {:.2} (taken to be 0); copies of another mode {:.2}; the \
+             before left another compacted size than its build's {:.2} (taken to be 0), updates that kept decoded \
+             indices {:.2}, updates that skipped a compacted size {:.2}; copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
              without ALLOW_COMPACTION {:.2}, no post-build buffer {:.2}, destination with no copy the title reads \
              {:.2}, the rest (no host structure built) {:.2}; asks of another type {:.2}; dispatches of programs \
@@ -5805,6 +5940,8 @@ pub(crate) fn report(frames: f64) {
             per(C_COMPACT_UNFLAGGED),
             per(C_COMPACT_UNREAD),
             per(C_UPDATE_RESIZED),
+            per(C_DECODES_KEPT),
+            per(C_UPDATE_UNSIZED),
             per(C_COPY_OTHER_MODE),
             per(C_POST_ASKED),
             per(C_POST_GIVEN),
@@ -5972,6 +6109,12 @@ pub(crate) fn report(frames: f64) {
     if !examples.is_empty() {
         tracing::debug!("  host ray tracing, committed hits' samples (lanes since the last report):\n{}", examples.join("\n"));
     }
+}
+
+/// Checks whether an update should emit a post-build compacted-size query.
+#[inline]
+fn takes_size(flags: u32, compactable: Option<bool>, asked: bool) -> bool {
+    flags & ALLOW_COMPACTION != 0 && (flags & 0x20 == 0 || asked || compactable != Some(true))
 }
 
 /// Checks whether an existing structure `(top, updatable, build_flags, geom_sig)` can legally be
@@ -6441,5 +6584,29 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+
+    #[test]
+    fn updates_of_compacted_structures_write_no_compacted_size() {
+        use super::{ALLOW_COMPACTION, takes_size};
+
+        assert!(takes_size(ALLOW_COMPACTION, None, false));
+        assert!(takes_size(ALLOW_COMPACTION, Some(true), false));
+        assert!(!takes_size(ALLOW_COMPACTION | 0x20, Some(true), false));
+        assert!(takes_size(ALLOW_COMPACTION | 0x20, Some(true), true));
+        assert!(takes_size(ALLOW_COMPACTION | 0x20, Some(false), false));
+        assert!(!takes_size(0x20, Some(false), true));
+    }
+
+    #[test]
+    fn kept_indices_serve_only_the_same_decodes() {
+        use super::same_decodes;
+
+        let kept = [(0usize, 12u32, false), (2, 8, true)];
+        assert!(same_decodes(kept.into_iter(), [(0, 12, false), (2, 8, true)].into_iter()));
+        assert!(!same_decodes(kept.into_iter(), [(0, 12, false)].into_iter()));
+        assert!(!same_decodes(kept.into_iter(), [(0, 12, true), (2, 8, true)].into_iter()));
+        assert!(!same_decodes(kept.into_iter(), [(0, 14, false), (2, 8, true)].into_iter()));
+        assert!(!same_decodes(kept.into_iter(), [(1, 12, false), (2, 8, true)].into_iter()));
     }
 }
