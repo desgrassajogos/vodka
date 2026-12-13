@@ -52,8 +52,6 @@ struct MeshVert
     float  tc7      : TEXCOORD7;
 };
 
-groupshared uint2 gs_meshCounts;
-
 uint safe_addr(uint base, uint off)
 {
     uint sum = off + base;
@@ -396,10 +394,12 @@ void main(
     out vertices MeshVert verts[128],
     out indices  uint3    tris[128])
 {
-    uint tab0      = ud[2].x;
-    uint tab1      = ud[2].y;
-    uint tab2      = ud[2].z;
-    uint packedCmd = ud[3].y;
+    const uint  z         = ud[0].x; // always 0; dynamic row defeats NVIDIA #2811 stale root-constant cache
+    const uint4 ud2       = ud[2u + z];
+    uint tab0      = ud2.x;
+    uint tab1      = ud2.y;
+    uint tab2      = ud2.z;
+    uint packedCmd = ud[3u + z].y;
 
     uint gid       = groupId.x;
     uint packShift = packedCmd >> 29;
@@ -412,13 +412,15 @@ void main(
     uint meshletSlot = gid;
     uint subV = 0u;
     uint subP = 0u;
+    uint packV = 0u;
+    uint packP = 0u;
 
     if (packShift != 0u)
     {
         baseMeshlet = gid << packShift;
         uint packWord = meshletBuf.buf.Load(meshletBuf.base + 12u);
-        uint packV = (packWord & 127u) + 1u;
-        uint packP = ((packWord >> 7) & 127u) + 1u;
+        packV = (packWord & 127u) + 1u;
+        packP = ((packWord >> 7) & 127u) + 1u;
         subV = tid / packV;
         subP = tid / packP;
         meshletSlot = baseMeshlet + subV;
@@ -446,31 +448,24 @@ void main(
     uint vertSectionBase = primSectionBase + (idxByteBase << 2);
     uint vertStreamOff   = vertSectionBase + (vertListIdx << 1);
 
-    uint totalVerts   = mVertCount;
-    uint totalPrims   = mPrimCount;
+    uint outV         = mVertCount;
+    uint outP         = mPrimCount;
     uint localV       = tid;
     uint localP       = tid;
     uint primVertBase = 0u;
 
     if (packShift != 0u)
     {
-        uint packCount = min(baseMeshlet + (1u << packShift), totalPacked) - baseMeshlet;
-        totalVerts   = packCount * mVertCount;
-        totalPrims   = packCount * mPrimCount;
-        localV       = tid - subV * mVertCount;
-        localP       = tid - subP * mPrimCount;
-        primVertBase = subP * mVertCount;
-    }
-
-    uint outV = totalVerts;
-    uint outP = totalPrims;
-    if (packShift != 0u)
-    {
-        if (tid == 0u)
-            gs_meshCounts = uint2(totalVerts, totalPrims);
-        GroupMemoryBarrierWithGroupSync();
-        outV = gs_meshCounts.x;
-        outP = gs_meshCounts.y;
+        uint packCount = 1u << packShift;
+        if ((packedCmd & 0x08000000u) != 0u)
+        {
+            packCount = (totalPacked > baseMeshlet) ? min(packCount, totalPacked - baseMeshlet) : 0u;
+        }
+        outV         = packCount * packV;
+        outP         = packCount * packP;
+        localV       = tid - subV * packV;
+        localP       = tid - subP * packP;
+        primVertBase = subP * packV;
     }
 
     bool invalid = (outV == 0u) || (outP == 0u) || (outV > 128u) || (outP > 128u);
@@ -481,10 +476,21 @@ void main(
     // Emit triangle indices first so primitive registers die before vertex & wind work
     if (tid < outP)
     {
-        uint3 tri = uint3(0u, 0u, 0u);
-        if (tid < totalPrims)
+        uint mPrimCountP  = mPrimCount;
+        uint primListIdxP = primListIdx;
+        if (packShift != 0u)
         {
-            uint  triWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdx) << 2)));
+            uint  meshletSlotP = baseMeshlet + subP;
+            uint  subMeshletP  = meshletSlotP % meshletCount;
+            uint2 mDescP       = meshletBuf.buf.Load2(safe_addr(meshletBuf.base, 12u + (subMeshletP << 4)));
+            mPrimCountP        = ((mDescP.x >> 7) & 127u) + 1u;
+            primListIdxP       = (mDescP.y >> 16) | ((mDescP.x << 1) & 65536u);
+        }
+
+        uint3 tri = uint3(0u, 0u, 0u);
+        if (localP < mPrimCountP)
+        {
+            uint  triWord = meshletBuf.buf.Load(safe_addr(meshletBuf.base, primSectionBase + ((localP + primListIdxP) << 2)));
             uint3 idx     = uint3(triWord & 127u, (triWord >> 7) & 127u, (triWord >> 14) & 127u) + primVertBase;
             if (idx.x < outV && idx.y < outV && idx.z < outV)
                 tri = idx;
@@ -495,7 +501,7 @@ void main(
     if (tid >= outV)
         return;
 
-    if (tid >= totalVerts)
+    if (localV >= mVertCount)
     {
         MeshVert z = (MeshVert)0;
         verts[tid] = z;

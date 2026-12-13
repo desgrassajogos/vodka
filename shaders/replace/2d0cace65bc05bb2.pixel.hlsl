@@ -56,9 +56,11 @@ struct PSIn
 
 uint2 main(PSIn inp) : SV_Target0
 {
-    const uint tab0        = ud[2].x;
-    const uint flagBits    = ud[2].z;
-    const uint hairInstIdx = ud[3].y;
+    const uint  z           = ud[0].x; // always 0; dynamic row defeats NVIDIA #2811 stale root-constant cache
+    const uint4 ud2         = ud[2u + z];
+    const uint  tab0        = ud2.x;
+    const uint  flagBits    = ud2.z;
+    const uint  hairInstIdx = ud[3u + z].y;
 
     uint px = uint(inp.pos.x);
     uint py = uint(inp.pos.y);

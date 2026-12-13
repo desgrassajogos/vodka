@@ -96,11 +96,14 @@ void main(
     out vertices VertexOut verts[128],
     out indices uint3 tris[128])
 {
-    const uint tab0         = ud[2].x;
-    const uint tab1         = ud[2].y;
-    const uint tab2         = ud[2].z;
-    const uint meshletParam = ud[3].y;
-    const uint drawConstOff = ud[3].z;
+    const uint  z            = ud[0].x; // always 0; dynamic row defeats NVIDIA #2811 stale root-constant cache
+    const uint4 ud2          = ud[2u + z];
+    const uint4 ud3          = ud[3u + z];
+    const uint  tab0         = ud2.x;
+    const uint  tab1         = ud2.y;
+    const uint  tab2         = ud2.z;
+    const uint  meshletParam = ud3.y;
+    const uint  drawConstOff = ud3.z;
     const uint gid          = groupId.x;
 
     uint meshletBase;

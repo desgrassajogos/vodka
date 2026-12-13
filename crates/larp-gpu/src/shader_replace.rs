@@ -1151,11 +1151,14 @@ mod tests {
     #[test]
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
-        assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("f841ad74ec6e7367.mesh.dxil"));
+        assert!(retired("5bd95fdec765c0d6.mesh.views"));
         assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(!retired("b7a81f5b96f4ca93.mesh.dxil"));
+        assert!(!retired("64ea0f3428db6a24.pixel.dxil"));
         assert!(!retired("6697dff15287e544.pixel.dxil"));
-        assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
-        assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
+        assert!(!retired("f841ad74ec6e7367.meshx.dxil"));
+        assert!(!retired("f841ad74ec6e7367.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
     }
 

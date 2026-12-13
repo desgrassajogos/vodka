@@ -1274,9 +1274,104 @@ struct Lower<'a> {
     mesh_writes: Vec<usize>,
     /// `LARP_F16_NATIVE` active: the 16-bit float narrowings emitted ([`Self::f16_bits`]).
     f16_sites: super::f16native::Sites,
-    /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
+    /// Values whose backward dataflow feeds `v_cmp*_class_f32/f16`,
     /// requiring exact `0 * anything = 0` legacy multiplication semantics.
-    has_class_check: bool,
+    class_check_cone: HashSet<Value>,
+}
+
+/// Values in `p` whose backward dataflow feeds any `v_cmp*_class_f32/f16`
+/// instruction. Legacy multiplications outside this cone do not need the
+/// 5-instruction `0 * Inf = 0` emulation when `FAST_MUL_LEGACY` is active.
+fn class_check_cone(p: &Program) -> HashSet<Value> {
+    let is_class_check = |name: &str| {
+        matches!(
+            name,
+            "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+        )
+    };
+    let mut work = Vec::new();
+    let mut cone = HashSet::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            if is_class_check(inst.name()) {
+                let operands = crate::ir::operand_reads(p, inst);
+                for &(reg, v) in &inst.reads {
+                    if !matches!(reg, Reg::S(126 | 127))
+                        && operands.contains(&reg)
+                        && cone.insert(v)
+                    {
+                        work.push(v);
+                    }
+                }
+            }
+        }
+    }
+    if work.is_empty() {
+        return cone;
+    }
+    let mut def_inst: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut def_phi: HashMap<Value, (usize, usize)> = HashMap::new();
+    let mut has_lds_writes = false;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, phi) in block.phis.iter().enumerate() {
+            def_phi.insert(phi.value, (b, i));
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.writes {
+                def_inst.insert(v, (b, i));
+            }
+            let name = inst.name();
+            if name.starts_with("ds_write") || name.starts_with("ds_store") {
+                has_lds_writes = true;
+            }
+        }
+    }
+    let mut seeded_lds = false;
+    while let Some(v) = work.pop() {
+        if let Some(&(b, i)) = def_inst.get(&v) {
+            let inst = &p.blocks[b].insts[i];
+            let operands = crate::ir::operand_reads(p, inst);
+            for &(reg, r) in &inst.reads {
+                if !matches!(reg, Reg::S(126 | 127))
+                    && (operands.contains(&reg)
+                        || inst.writes.iter().any(|&(wreg, wv)| wv == v && wreg == reg))
+                    && cone.insert(r)
+                {
+                    work.push(r);
+                }
+            }
+            let name = inst.name();
+            if has_lds_writes
+                && !seeded_lds
+                && (name.starts_with("ds_read") || name.starts_with("ds_load"))
+            {
+                seeded_lds = true;
+                for blk in &p.blocks {
+                    for s_inst in &blk.insts {
+                        let s_name = s_inst.name();
+                        if s_name.starts_with("ds_write") || s_name.starts_with("ds_store") {
+                            let s_ops = crate::ir::operand_reads(p, s_inst);
+                            for &(s_reg, r) in &s_inst.reads {
+                                if !matches!(s_reg, Reg::S(126 | 127))
+                                    && s_ops.contains(&s_reg)
+                                    && cone.insert(r)
+                                {
+                                    work.push(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(&(b, i)) = def_phi.get(&v) {
+            for &arg in &p.blocks[b].phis[i].args {
+                if cone.insert(arg) {
+                    work.push(arg);
+                }
+            }
+        }
+    }
+    cone
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -3752,12 +3847,7 @@ impl<'a> Lower<'a> {
         {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
-        let has_class_check = insts().any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
+        let class_check_cone = class_check_cone(p);
         Lower {
             s,
             x,
@@ -3906,7 +3996,7 @@ impl<'a> Lower<'a> {
             mesh_call: None,
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
-            has_class_check,
+            class_check_cone,
         }
     }
 
@@ -6353,8 +6443,12 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        let feeds_class_check = inst
+            .writes
+            .iter()
+            .any(|&(_, v)| self.class_check_cone.contains(&v));
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
+            && !feeds_class_check
             && !self.s.m.may_be_non_finite(a, 3)
             && !self.s.m.may_be_non_finite(b, 3);
         legacy_product(&mut self.s.m, c, a, b, fast)
@@ -17130,5 +17224,106 @@ mod user_zero_tests {
         assert!(user_zero_for(true, HwStage::Vs));
         assert!(!user_zero_for(true, HwStage::Cs));
         assert!(!user_zero_for(false, HwStage::Ps));
+    }
+}
+
+#[cfg(test)]
+mod class_check_cone_tests {
+    use super::class_check_cone;
+    use crate::ir::{self, Reg};
+
+    fn vop2(op: u32, dst: u32, src1: u32, src0: u32) -> u32 {
+        (op << 25) | (dst << 17) | (src1 << 9) | src0
+    }
+
+    fn vop1(op: u32, dst: u32, src0: u32) -> u32 {
+        0x7e00_0000 | (dst << 17) | (op << 9) | src0
+    }
+
+    fn vopc(op: u32, src1: u32, src0: u32) -> u32 {
+        0x7c00_0000 | (op << 17) | (src1 << 9) | src0
+    }
+
+    fn s_cmp_eq_u32(src0: u32, src1: u32) -> u32 {
+        0xbf00_0000 | (src1 << 8) | src0
+    }
+
+    fn s_cbranch_scc0(rel: i16) -> u32 {
+        0xbf84_0000 | (rel as u16 as u32)
+    }
+
+    fn s_endpgm() -> u32 {
+        0xbf81_0000
+    }
+
+    fn build(words: &[u32]) -> ir::Program {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        ir::build(&bytes, false, 16).expect("build test IR")
+    }
+
+    #[test]
+    fn marks_feeding_legacy_mul_and_leaves_unrelated_mul_outside_cone() {
+        // v4 = v_mul_legacy_f32 v0, v1  (feeds v_cmp_class_f32)
+        // v5 = v_mul_legacy_f32 v2, v3  (unrelated)
+        // v_cmp_class_f32 vcc, v4, 0x3
+        let p = build(&[
+            vop2(0x07, 4, 1, 256 + 0),
+            vop2(0x07, 5, 3, 256 + 2),
+            vopc(0x88, 128 + 3, 256 + 4),
+            s_endpgm(),
+        ]);
+        let cone = class_check_cone(&p);
+        let mul_feed = p.blocks[0].insts[0].write(Reg::V(4)).expect("v4");
+        let mul_unrelated = p.blocks[0].insts[1].write(Reg::V(5)).expect("v5");
+        assert!(cone.contains(&mul_feed));
+        assert!(!cone.contains(&mul_unrelated));
+    }
+
+    #[test]
+    fn traces_through_phi_into_class_check() {
+        // if s0 == 0 { v4 = v_mul_legacy_f32 v0, v1 } else { v4 = v_mov_b32 v2 }
+        // v_cmp_class_f32 vcc, v4, 0x3
+        let p = build(&[
+            s_cmp_eq_u32(0, 128),
+            s_cbranch_scc0(2),
+            vop2(0x07, 4, 1, 256 + 0),
+            0xbf82_0001, // s_branch +1
+            vop1(0x01, 4, 256 + 2),
+            vopc(0x88, 128 + 3, 256 + 4),
+            s_endpgm(),
+        ]);
+        let cone = class_check_cone(&p);
+        let mul_in_branch = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.name() == "v_mul_legacy_f32")
+            .and_then(|i| i.write(Reg::V(4)))
+            .expect("mul v4");
+        assert!(cone.contains(&mul_in_branch));
+    }
+
+    #[test]
+    fn exec_mask_does_not_leak_unrelated_mul_into_cone() {
+        // v5 = v_mul_legacy_f32 v2, v3 (inside an EXEC-masked branch: s_and_saveexec_b32)
+        // v_cmp_class_f32 vcc, v0, 0x3 (unrelated to v5, shares EXEC)
+        // s_and_saveexec_b32 s1, vcc (0xbe81_206a? or v_cmpx_class_f32 directly under EXEC!)
+        // Use v_cmp_lt_f32 vcc, v0, v1 -> s_and_saveexec_b32 -> v5 = v_mul_legacy_f32 -> v_cmp_class_f32 vcc, v6, 0x3
+        let p = build(&[
+            vop2(0x07, 5, 3, 256 + 2),       // v5 = v_mul_legacy_f32 v2, v3
+            vopc(0x01, 256 + 1, 256 + 0),    // v_cmp_lt_f32 vcc, v0, v1
+            0xbe81_3c6a,                     // s_and_saveexec_b32 s1, vcc
+            vopc(0x88, 128 + 3, 256 + 6),    // v_cmp_class_f32 vcc, v6, 0x3 (reads EXEC!)
+            s_endpgm(),
+        ]);
+        let cone = class_check_cone(&p);
+        let mul_unrelated = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|i| i.name() == "v_mul_legacy_f32")
+            .and_then(|i| i.write(Reg::V(5)))
+            .expect("mul v5");
+        assert!(!cone.contains(&mul_unrelated));
     }
 }

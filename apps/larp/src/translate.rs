@@ -619,18 +619,31 @@ fn check(
     if t.list && shader.root_srvs.contains(&emit::SLOT_SHIFTS) {
         t.lines.push(format!("{}  adds raw view shifts (t253)", label()));
     }
-    // `LARP_EMIT_DUMP` with `--list`: every emitted shader as a file.
-    if t.list
-        && let Ok(dir) = std::env::var("LARP_EMIT_DUMP")
-    {
-        let name: String = label()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
-        let _ = std::fs::write(
-            format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
-            &shader.dxil,
-        );
+    // `LARP_EMIT_DUMP`: dump emitted shaders to files.
+    // If `LARP_EMIT_HASHES` is set (comma-separated hashes), dump matching hashes even without `--list`.
+    if let Ok(dir) = std::env::var("LARP_EMIT_DUMP") {
+        if let Ok(filter) = std::env::var("LARP_EMIT_HASHES") {
+            if filter.split(',').any(|h| h.trim().eq_ignore_ascii_case(hash)) {
+                let st = match shader.stage {
+                    HwStage::Ps => "ps",
+                    HwStage::Vs => "vs",
+                    HwStage::Cs => "cs",
+                    HwStage::Ms => "ms",
+                    _ => "other",
+                };
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(format!("{dir}/{hash}.{st}.dxil"), &shader.dxil);
+            }
+        } else if t.list {
+            let name: String = label()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            let _ = std::fs::write(
+                format!("{dir}/{}.dxil", &name[name.len().saturating_sub(100)..]),
+                &shader.dxil,
+            );
+        }
     }
     if let Some(device) = checks.host
         && !larp_gpu::pipeline::left_out_on_amd(hash)

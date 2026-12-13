@@ -97,10 +97,12 @@ struct PSOutput
 
 PSOutput main(PSInput input)
 {
-    const uint tabA   = ud[2].x;
-    const uint tabB   = ud[2].y;
-    const uint tabC   = ud[2].z;
-    const uint matOff = ud[3].z;
+    const uint  z      = ud[0].x; // always 0; dynamic row defeats NVIDIA #2811 stale root-constant cache
+    const uint4 ud2    = ud[2u + z];
+    const uint  tabA   = ud2.x;
+    const uint  tabB   = ud2.y;
+    const uint  tabC   = ud2.z;
+    const uint  matOff = ud[3u + z].z;
 
     // 1. Vectorized load of all 5 material texture slots (matOff + 0, +4, +12, +16, +20).
     uint matBase;
