@@ -1661,6 +1661,27 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
 /// Title pipelines created (with shaders): graphics and mesh, compute.
 static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The frame a wait budget belongs to (none before the first wait) and what
+/// was waited of it, or is taken by a thread waiting now.
+type FrameSpent = (Option<u64>, Duration);
+
+/// What a thread of `frame` may still wait of `budget`, taken from `spent`.
+fn take_frame_budget(spent: &mut FrameSpent, budget: Duration, frame: u64) -> Duration {
+    match spent.0 {
+        Some(newest) if frame < newest => Duration::ZERO,
+        Some(newest) if frame == newest => {
+            let left = budget.saturating_sub(spent.1);
+            spent.1 += left;
+            left
+        }
+        // No frame yet, or a newer one: its budget begins, taken whole.
+        _ => {
+            *spent = (Some(frame), budget);
+            budget
+        }
+    }
+}
+
 /// Waits for `p` while frame `frame` has budget left ([`WAIT_BUDGET`]).
 ///
 /// The frame's budget is one for all threads together: a thread that
@@ -1670,20 +1691,17 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// with nothing counted yet and waited the whole half second, 2.5 s of
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
+///
+/// The budget is the newest frame's: a thread still recording an older
+/// frame when a newer one has begun gets nothing. Reset for it, the count
+/// went back to that older frame, the next thread on the newer frame reset
+/// it again, and each of them waited a whole budget (larpcity/larp#4270).
 fn wait(p: &Pending, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
-    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
-    let left = {
-        let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
-        if spent.0 != frame {
-            *spent = (frame, Duration::ZERO);
-        }
-        let left = WAIT_BUDGET.saturating_sub(spent.1);
-        spent.1 += left;
-        left
-    };
+    static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+    let left = take_frame_budget(&mut SPENT.lock().unwrap_or_else(|e| e.into_inner()), WAIT_BUDGET, frame);
     if left.is_zero() {
         return;
     }
@@ -1699,7 +1717,7 @@ fn wait(p: &Pending, frame: u64) {
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
-        if spent.0 == frame {
+        if spent.0 == Some(frame) {
             spent.1 = spent.1.saturating_sub(left - waited);
         }
     }
@@ -3049,5 +3067,24 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+}
+
+#[cfg(test)]
+mod frame_budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_still_on_an_older_frame_takes_none_of_a_newer_frames_budget() {
+        let budget = Duration::from_millis(500);
+        let mut spent: FrameSpent = (None, Duration::ZERO);
+        assert_eq!(take_frame_budget(&mut spent, budget, 11), budget);
+        // Frame 11 used 100 ms of it and gave the rest back.
+        spent.1 = Duration::from_millis(100);
+        assert_eq!(take_frame_budget(&mut spent, budget, 10), Duration::ZERO);
+        assert_eq!(spent, (Some(11), Duration::from_millis(100)));
+        assert_eq!(take_frame_budget(&mut spent, budget, 11), Duration::from_millis(400));
+        assert_eq!(take_frame_budget(&mut spent, budget, 11), Duration::ZERO);
+        assert_eq!(take_frame_budget(&mut spent, budget, 12), budget);
     }
 }
