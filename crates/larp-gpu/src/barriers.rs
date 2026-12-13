@@ -1142,6 +1142,8 @@ impl Read {
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let resource = copy.texture.as_raw();
+        // (Asked before `copy` moves into the list of copies below.)
+        let zero = self.direct && zeroes(r, &copy.texture);
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
@@ -1162,7 +1164,7 @@ impl Read {
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }
-        if self.direct && zeroes(r, &copy.texture) {
+        if zero {
             self.zeroed.push(self.textures.len());
         }
         self.textures.push(Texture {
@@ -1672,7 +1674,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
-const SYNC_RENDER_TARGET: u32 = 0x40;
 const ACCESS_RENDER_TARGET: u32 = 0x8;
 
 /// Whether title entry `r` on host texture `texture` takes it out of the

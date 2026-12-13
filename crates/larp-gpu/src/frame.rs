@@ -76,8 +76,10 @@ static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_EVEN_PACING").is_none()
-            || larp_core::switch::on("LARP_EVEN_PACING");
+        let off = std::env::var_os("LARP_EVEN_PACING").is_some_and(|v| {
+            matches!(v.to_string_lossy().trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")
+        });
+        let on = !off;
         if on {
             tracing::info!(
                 "frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)"
