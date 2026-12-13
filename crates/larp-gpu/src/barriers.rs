@@ -47,7 +47,7 @@
 //!   generation's copies of the upscaler's inputs, a cast view's copy),
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
 //!   does not know the layout a texture has at its start.
-//!   Unless `LARP_KEEP_SHADER_RESOURCE=0`, SHADER_RESOURCE
+//!   With `LARP_KEEP_SHADER_RESOURCE=1` (off by default) SHADER_RESOURCE
 //!   keeps the title's layout, access and sync, so the card need not undo
 //!   its compression of the texture; the layer's two copies that read such
 //!   a texture inside a title list (frame generation's inputs and alias
@@ -404,19 +404,19 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
-/// Whether `LARP_KEEP_SHADER_RESOURCE` asks for it: unset or `1` does.
+/// Whether `LARP_KEEP_SHADER_RESOURCE` asks for it: only `1` does.
 fn keep_shader_resource_setting(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), None | Some("1"))
+    matches!(value.map(str::trim), Some("1"))
 }
 
 /// Whether title textures stay in SHADER_RESOURCE (the module's notes).
-/// On unless `LARP_KEEP_SHADER_RESOURCE` is set to anything but `1`.
+/// Off unless `LARP_KEEP_SHADER_RESOURCE=1`.
 pub(crate) fn keep_shader_resource() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = keep_shader_resource_setting(std::env::var("LARP_KEEP_SHADER_RESOURCE").ok().as_deref());
         if on {
-            tracing::info!("barriers: shader-read textures keep SHADER_RESOURCE (LARP_KEEP_SHADER_RESOURCE=0 to undo)");
+            tracing::info!("barriers: shader-read textures keep SHADER_RESOURCE (LARP_KEEP_SHADER_RESOURCE=1)");
         }
         on
     })
@@ -3252,11 +3252,10 @@ mod copy_source_layout_tests {
 
     #[test]
     fn keep_shader_resource_changes_only_that_layout_and_only_when_asked() {
-        for value in [Some(""), Some("0"), Some("on"), Some("true")] {
+        for value in [None, Some(""), Some("0"), Some("on"), Some("true")] {
             assert!(!keep_shader_resource_setting(value), "{value:?}");
         }
         assert!(keep_shader_resource_setting(Some(" 1 ")));
-        assert!(keep_shader_resource_setting(None));
         let srv = (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING);
         assert_eq!(side_for_keep(srv.0, srv.1, srv.2, false, true), srv);
         assert_eq!(
