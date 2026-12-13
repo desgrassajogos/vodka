@@ -16683,10 +16683,10 @@ mod phi_retry_tests {
             native: &native, p: &p, st: &st, io: &io, res: &res,
             inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
         };
-        let fixed = Fixed::new(&parts);
+        let shared = Shared::of(&parts);
         let bad = HashMap::new();
         let empty = HashSet::new();
-        let mut l = Lower::new(&parts, &fixed, &fixed.ieee, &bad, &empty, &empty, &empty);
+        let mut l = Lower::new(&parts, &shared, &bad, &empty, &empty, &empty);
         l.vals.insert(Value(102), Val::Missing("missing data"));
         for tail in &mut l.tail {
             *tail = Some(l.s.m.new_block());
