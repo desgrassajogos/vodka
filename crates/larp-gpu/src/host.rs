@@ -623,6 +623,63 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
     (now >> 32).saturating_sub(moment >> 32) >= frames && tenths * 100 >= ms
 }
 
+/// Reads `LARP_HOST_NATIVE16` from the environment (`None` when unset or unrecognized).
+pub fn native16_env_override() -> Option<bool> {
+    match std::env::var("LARP_HOST_NATIVE16").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolves whether SM 6.2 native 16-bit shader ops are enabled from an
+/// optional host `OPTIONS4` probe and optional `LARP_HOST_NATIVE16` override,
+/// returning `(enabled, ignored_force_on)`.
+///
+/// Auto-enabled on supported hosts (`probed == Some(true)`) unless
+/// `LARP_HOST_NATIVE16=0` disables it. Rejected with `ignored_force_on = true`
+/// when a probed host reports `Some(false)`.
+pub fn resolve_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    match (probed, env_override) {
+        (Some(true), None | Some(true)) => (true, false),
+        (Some(false), Some(true)) => (false, true),
+        (None, Some(true)) => (true, false),
+        _ => (false, false),
+    }
+}
+
+/// Resolves and records the host native 16-bit shader ops setting in
+/// `larp_shader::emit`.
+pub fn apply_host_native16(probed: Option<bool>, env_override: Option<bool>) -> (bool, bool) {
+    let (enabled, ignored_force_on) = resolve_host_native16(probed, env_override);
+    if ignored_force_on {
+        tracing::warn!(
+            "LARP_HOST_NATIVE16=1 ignored: host device does not support Native16BitShaderOpsSupported; keeping non-native 16-bit fallback"
+        );
+    } else if probed == Some(true) && enabled {
+        tracing::info!("host device: enabling SM 6.2 native 16-bit shader ops (disable with LARP_HOST_NATIVE16=0)");
+    }
+    larp_shader::emit::set_host_native16(enabled);
+    (enabled, ignored_force_on)
+}
+
+/// Queries `D3D12_FEATURE_D3D12_OPTIONS4` on `device` for
+/// `Native16BitShaderOpsSupported`.
+pub fn probe_device_native16(device: &ID3D12Device) -> bool {
+    let mut o4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    // SAFETY: `o4` is a valid `OPTIONS4` output buffer of `size_of_val(&o4)` bytes.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS4,
+                (&raw mut o4).cast(),
+                size_of_val(&o4) as u32,
+            )
+            .is_ok()
+            && o4.Native16BitShaderOpsSupported.as_bool()
+    }
+}
+
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -702,6 +759,19 @@ mod host_ram_tests {
         }
         assert_eq!(host_ram_floor_mb(Some(" 768 ")), 768);
         assert_eq!(host_ram_floor_mb(Some("999999999")), 1 << 26);
+    }
+
+    #[test]
+    fn resolve_host_native16_auto_enables_on_supported_and_respects_override() {
+        assert_eq!(resolve_host_native16(Some(true), None), (true, false));
+        assert_eq!(resolve_host_native16(Some(true), Some(true)), (true, false));
+        assert_eq!(resolve_host_native16(Some(true), Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(Some(false), None), (false, false));
+        assert_eq!(resolve_host_native16(Some(false), Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(Some(false), Some(true)), (false, true));
+        assert_eq!(resolve_host_native16(None, None), (false, false));
+        assert_eq!(resolve_host_native16(None, Some(false)), (false, false));
+        assert_eq!(resolve_host_native16(None, Some(true)), (true, false));
     }
 
     #[test]
@@ -2190,6 +2260,13 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        let probed = probe_device_native16(&device);
+        let (native_16bit, _) = apply_host_native16(Some(probed), native16_env_override());
+        tracing::info!(
+            probed,
+            native_16bit,
+            "host device: native 16-bit shader ops (LARP_HOST_NATIVE16=0 to disable)"
+        );
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -17038,6 +17115,13 @@ unsafe impl Send for Windowed {}
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// Packed swapchain dimensions `(width << 32) | height` for borderless aspect fitting.
 static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the host swap chain is known and fits within `width` x `height`.
+pub(crate) fn swapchain_fits(width: u32, height: u32) -> bool {
+    let packed = SWAPCHAIN_SIZE.load(Ordering::Acquire);
+    let (sw, sh) = ((packed >> 32) as u32, packed as u32);
+    sw > 0 && sh > 0 && sw <= width && sh <= height
+}
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

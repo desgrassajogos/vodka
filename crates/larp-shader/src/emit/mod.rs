@@ -128,7 +128,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
+pub use lower::{host_float_bits, host_max_wave, host_native16, host_uses_wave32, set_host_max_wave, set_host_native16, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{host_is_rdna2, set_host_rdna2};
 pub use rect::rect_list_gs;
@@ -217,6 +217,7 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   direct `FMax`/`FMin`/`Frac`/`FMad`/`Saturate`, and f32 algebraic folding.
 ///   1024 native float classification and folds for lane counts, uniform
 ///   16384 loop-invariant code motion (`opt::LICM`).
+///   32768 native SM 6.2 16-bit float ops (`opt::NATIVE_F16`) where the host supports them.
 ///   broadcasts, quad differences, float joins, and (with 512) f16 round trips.
 ///   2048 eliminate per-lane register selects where all uses share a guard,
 ///   and reuse dominating values exposed by late rewrites.
@@ -227,8 +228,30 @@ pub(crate) const FAST_FP: u32 = 512;
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(mask) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return mask;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(mask)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

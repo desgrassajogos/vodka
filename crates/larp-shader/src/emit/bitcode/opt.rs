@@ -93,11 +93,13 @@ pub const WIDE: u32 = 4096;
 pub const DOM_LOADS: u32 = 8192;
 /// Loop-invariant instructions computed once, before their natural loop.
 pub const LICM: u32 = 16384;
+/// Native SM 6.2 16-bit float (`half`) lowering where the host supports it.
+pub const NATIVE_F16: u32 = 32768;
 /// The passes over the module.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | LICM;
 /// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
 /// `v_mul_legacy_f32` select folding.
@@ -146,6 +148,37 @@ impl<T: Copy + Default, const N: usize> ProofMemo<T, N> {
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
+/// Decodes IEEE-754 binary16 bits into `f32` (preserving Inf/NaN classification).
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let e = 127 - 14 - shift;
+            let m = (mant << (shift + 13)) & 0x7F_FFFF;
+            sign | (e << 23) | m
+        }
+    } else if exp == 0x1F {
+        sign | 0x7F80_0000 | (mant << 13) | u32::from(mant != 0)
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+/// Decodes an IEEE-754 `f32` or `f16` constant pair for `Op::Cmp` folding.
+fn cmp_float_consts(a: &Const, b: &Const) -> Option<(f32, f32)> {
+    match (a, b) {
+        (Const::Float(x), Const::Float(y)) => Some((f32::from_bits(*x), f32::from_bits(*y))),
+        (Const::Half(x), Const::Half(y)) => Some((f16_to_f32(*x), f16_to_f32(*y))),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Usage {
     /// A wave or quad operation.
@@ -154,6 +187,8 @@ pub(crate) struct Usage {
     pub rovs: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// Native SM 6.2 16-bit integer or half-float values (`half` or `i16`).
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -1243,7 +1278,7 @@ impl Module {
     fn stable_square_input(&self, v: V, memo: &mut ProofMemo<bool, 32>) -> bool {
         if let V::Const(c) = v {
             return match &self.consts[c as usize].1 {
-                Const::Int(_) | Const::Float(_) => true,
+                Const::Int(_) | Const::Half(_) | Const::Float(_) => true,
                 Const::Aggregate(fields) => {
                     fields.iter().all(|&x| self.int_k(V::Const(x)).is_some())
                 }
@@ -3410,12 +3445,7 @@ impl Module {
                 let (V::Const(x), V::Const(y)) = (a, b) else {
                     return None;
                 };
-                let (Const::Float(x), Const::Float(y)) =
-                    (&self.consts[x as usize].1, &self.consts[y as usize].1)
-                else {
-                    return None;
-                };
-                let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
+                let (x, y) = cmp_float_consts(&self.consts[x as usize].1, &self.consts[y as usize].1)?;
                 let unordered = x.is_nan() || y.is_nan();
                 // Bits 0-2 of a predicate: equal, greater, less; bit 3:
                 // or unordered.
@@ -8873,6 +8903,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let native16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -8925,7 +8956,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= native16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let ot = self.type_of(v);
+                    u.int64 |= wide(ot);
+                    u.native_16bit |= native16(ot);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

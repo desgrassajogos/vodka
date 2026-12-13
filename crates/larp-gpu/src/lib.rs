@@ -100,6 +100,7 @@ pub mod overlay;
 mod perf_flags;
 pub mod pipeline;
 mod primitive;
+mod ui_half;
 pub mod query;
 pub mod queue;
 mod queues;
@@ -144,8 +145,9 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    alt_enter, ask_display_mode, closes_game_window, display_mode_status, on_background_thread,
-    on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
+    alt_enter, apply_host_native16, ask_display_mode, closes_game_window, display_mode_status,
+    native16_env_override, on_background_thread, on_every_report, on_failure, on_frame_thread,
+    on_report, on_window_gone, on_window_input, probe_device_native16, resolve_host_native16,
     set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
