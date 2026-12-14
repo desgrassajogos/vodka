@@ -17,6 +17,17 @@ use crate::vehicle::AutoCenterMode;
 
 use super::{Pick, QUEUED, State, file, save_choice, state};
 
+/// An option's name in the display language (`setting.<key>.label` of the
+/// catalogues), or its English one.
+pub(super) fn setting_label(def: &larp_game::settings::Setting) -> &str {
+    larp_core::i18n::lookup(&format!("setting.{}.label", def.key)).unwrap_or(def.label)
+}
+
+/// What an option does, in the display language, or in English.
+pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
+    larp_core::i18n::lookup(&format!("setting.{}.about", def.key)).unwrap_or(def.about)
+}
+
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
 pub const DOWN: u32 = 2;
@@ -984,7 +995,7 @@ fn show(s: &mut State) {
             continue;
         }
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, opt.def.label, label_tone)];
+        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
                 spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
@@ -1016,7 +1027,7 @@ fn show(s: &mut State) {
     }
     rows.push(rule());
     let selected = list.get(at).map(|&o| &s.opts[o]);
-    let mut about = selected.map_or_else(Vec::new, |o| wrap(o.def.about, (COLUMNS - 2) as usize));
+    let mut about = selected.map_or_else(Vec::new, |o| wrap(setting_about(o.def), (COLUMNS - 2) as usize));
     about.resize(ABOUT_ROWS, String::new());
     for line in about.into_iter().take(ABOUT_ROWS) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));

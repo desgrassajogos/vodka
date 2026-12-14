@@ -651,17 +651,46 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         let stripe = px(2).max(1);
         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
     }
+    // Text: one cell per column (two for wide characters). ASCII uses the
+    // hand-drawn glyphs; any other character is rasterised by the system's
+    // fonts (`font::rasterize_unicode`) so translations draw their accents.
+    let traditional = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
-        for (i, c) in text.chars().enumerate() {
-            let column = column + i as u32 * big;
-            if column + big > u32::from(panel.columns) {
+        let mut col = column;
+        for c in text.chars() {
+            let cells = larp_core::i18n::char_width(c) as u32 * big;
+            if col + cells > u32::from(panel.columns) {
                 break;
             }
             if c == ' ' {
+                col += cells;
+                continue;
+            }
+            if !c.is_ascii() {
+                let left = look.margin + col * CELL_W;
+                let (x0, y0) = (px(left), px(top));
+                let (cell_w, cell_h) = (px(cells * CELL_W).max(1), px(GLYPH_H * big).max(1));
+                if let Some(mask) = font::rasterize_unicode(c, cell_w, cell_h, traditional) {
+                    let (x1, y1) = ((x0 + cell_w).min(width), (y0 + cell_h).min(height));
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let alpha = mask[(y - y0) as usize * cell_w as usize + (x - x0) as usize];
+                            if alpha > 0 {
+                                let cover = f32::from(alpha) / 255.0;
+                                let at = (y * width + x) as usize;
+                                let under = pixels[at];
+                                pixels[at] = std::array::from_fn(|n| {
+                                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+                                });
+                            }
+                        }
+                    }
+                }
+                col += cells;
                 continue;
             }
             let glyph = font::glyph(c);
-            let left = look.margin + column * CELL_W + big;
+            let left = look.margin + col * CELL_W + big;
             // The picture's pixels for one of the glyph's.
             let k = look.scale * big as f32;
             let (x0, y0) = (px(left), px(top));
@@ -692,6 +721,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                     }
                 }
             }
+            col += cells;
         }
     }
     Picture {

@@ -4,8 +4,10 @@
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
+//! * [`i18n`]: the display language of the in-game menu and overlays.
 
 pub mod config;
+pub mod i18n;
 pub mod logging;
 pub mod pad;
 pub mod policy;

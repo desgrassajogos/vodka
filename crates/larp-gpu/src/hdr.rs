@@ -6,7 +6,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -21,10 +21,38 @@ use windows::core::Interface;
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
+/// Paper white override from `settings.ini` / F10 menu (`0` = unset, else `f32::to_bits`).
+static PAPER_WHITE_ASKED: AtomicU32 = AtomicU32::new(0);
+/// Peak luminance override from `settings.ini` / F10 menu (`0` = unset, else `f32::to_bits`).
+static PEAK_NITS_ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// Sets the HDR10 preference from `settings.ini` (before the first HDR query).
 pub fn ask_hdr(on: bool) {
     HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
+}
+
+/// Sets the SDR UI paper white brightness in nits live from `settings.ini` / F10.
+pub fn ask_paper_white(nits: f32) {
+    if nits.is_finite() {
+        PAPER_WHITE_ASKED.store(nits.clamp(80.0, 500.0).to_bits(), Ordering::Release);
+    }
+}
+
+/// Clears the F10 paper white override back to the default (150 nits).
+pub fn clear_paper_white() {
+    PAPER_WHITE_ASKED.store(0, Ordering::Release);
+}
+
+/// Sets the peak HDR luminance override in nits from `settings.ini` (before first HDR query).
+pub fn ask_peak_nits(nits: f32) {
+    if nits.is_finite() {
+        PEAK_NITS_ASKED.store(nits.clamp(200.0, 10_000.0).to_bits(), Ordering::Release);
+    }
+}
+
+/// Clears the peak HDR luminance override back to the display's reported value.
+pub fn clear_peak_nits() {
+    PEAK_NITS_ASKED.store(0, Ordering::Release);
 }
 
 /// Whether HDR10 output was opted in via `LARP_HDR=1` or `settings.ini` (`hdr = on`).
@@ -63,16 +91,23 @@ pub fn status() -> String {
 
 /// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
 pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
+    static ENV_NITS: OnceLock<Option<f32>> = OnceLock::new();
+    if let Some(nits) = *ENV_NITS.get_or_init(|| {
         std::env::var("LARP_HDR_PAPER_WHITE")
             .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
-    })
+            .map(|v| v.clamp(80.0, 500.0))
+    }) {
+        return nits;
+    }
+    let bits = PAPER_WHITE_ASKED.load(Ordering::Acquire);
+    if bits != 0 {
+        f32::from_bits(bits).clamp(80.0, 500.0)
+    } else {
+        150.0
+    }
 }
 
 /// SMPTE ST 2084 constants.
@@ -175,7 +210,12 @@ pub fn display_info() -> Option<[f32; 3]> {
             .or_else(|_| std::env::var("DARNER_HDR_MAX_NITS"))
             .ok()
             .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|n| n.clamp(200.0, 10_000.0));
+            .filter(|v| v.is_finite())
+            .map(|n| n.clamp(200.0, 10_000.0))
+            .or_else(|| {
+                let bits = PEAK_NITS_ASKED.load(Ordering::Acquire);
+                (bits != 0).then(|| f32::from_bits(bits).clamp(200.0, 10_000.0))
+            });
         let min = if d.MinLuminance > 0.0 && d.MinLuminance.is_finite() {
             d.MinLuminance
         } else {

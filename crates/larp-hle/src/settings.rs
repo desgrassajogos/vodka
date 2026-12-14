@@ -91,6 +91,9 @@ impl Opt {
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
+            Some(i) if self.def.target == Target::Language => {
+                larp_core::i18n::language_name(self.def.choices[i].text).unwrap_or(self.def.choices[i].text).to_owned()
+            }
             Some(i) => self.def.choices[i].text.to_owned(),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
@@ -254,6 +257,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 _ => None,
             }
         }
+        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (80.0..=500.0).contains(v)),
+        Target::HdrPeakNits => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (200.0..=10_000.0).contains(v)),
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
@@ -265,6 +270,17 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(&text),
+        // A language tag of the catalogues, or the system's.
+        Target::Language => {
+            let trimmed = text.trim();
+            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+                Some(-1.0)
+            } else {
+                larp_core::i18n::language_tag(trimmed)
+                    .and_then(|tag| s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(tag)))
+                    .map(|c| c.value)
+            }
+        }
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -315,9 +331,28 @@ fn ours(target: Target, value: Option<f64>) {
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => match value {
+            Some(v) => larp_gpu::hdr::ask_paper_white(v as f32),
+            None => larp_gpu::hdr::clear_paper_white(),
+        },
+        Target::HdrPeakNits => match value {
+            Some(v) => larp_gpu::hdr::ask_peak_nits(v as f32),
+            None => larp_gpu::hdr::clear_peak_nits(),
+        },
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
+        Target::Language => {
+            // The order of the choices of the `language` option.
+            const LANGUAGE_TAGS: [&str; 11] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
+            let tag = match value {
+                Some(v) if v >= 0.0 => LANGUAGE_TAGS.get(v as usize).copied(),
+                // `auto` (the file or the variable): the system's language.
+                Some(_) => Some("auto"),
+                None => None,
+            };
+            larp_core::i18n::set_language(tag);
+        }
         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
@@ -335,7 +370,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
-        Target::Hdr => larp_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite | Target::HdrPeakNits => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::FirstPerson
@@ -343,6 +378,7 @@ fn ours_status(target: Target) -> String {
         | Target::ScreenEffect(_)
         | Target::DrawScale
         | Target::PanelScale
+        | Target::Language
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -514,6 +550,11 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     }
     for o in &mut opts {
         o.running = o.wanted;
+        // The language is only given to the layer when the file or the
+        // environment names one, so a menu change is not undone at the start.
+        if o.def.target == Target::Language && o.written().is_some() {
+            ours(o.def.target, o.written());
+        }
     }
     opts
 }
@@ -751,10 +792,13 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => None,
+            | Target::PanelScale
+            | Target::Language => None,
         }
     }
 }
@@ -789,10 +833,13 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => {}
+            | Target::PanelScale
+            | Target::Language => {}
         }
     }
 }

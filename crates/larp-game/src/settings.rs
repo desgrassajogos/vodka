@@ -80,6 +80,14 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Display language of the layer's menu and overlays (`larp_core::i18n`):
+    /// the choice's index in `LANGUAGE_TAGS` of `larp_hle::settings`, or the
+    /// default (English).
+    Language,
+    /// SDR UI paper white brightness in nits on HDR10 output (`larp_gpu::hdr::ask_paper_white`).
+    HdrPaperWhite,
+    /// Peak HDR luminance reported to the title in nits (`larp_gpu::hdr::ask_peak_nits`).
+    HdrPeakNits,
 }
 
 impl Target {
@@ -104,7 +112,10 @@ impl Target {
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
+            Target::HdrPeakNits => None,
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::Language => Some("English"),
         }
     }
 
@@ -128,9 +139,12 @@ impl Target {
             | Target::ScreenEffect(_)
             | Target::DisplayMode
             | Target::Hdr
+            | Target::HdrPaperWhite
+            | Target::HdrPeakNits
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::Language => false,
         }
     }
 }
@@ -426,6 +440,44 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR paper white (nits)",
+        about: "How bright the SDR parts (the HUD and the menus) are on an HDR10 output. Works immediately without restarting.",
+        target: Target::HdrPaperWhite,
+        choices: &[
+            c("80", 80.0),
+            c("100", 100.0),
+            c("120", 120.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_HDR_PAPER_WHITE"),
+    },
+    Setting {
+        key: "hdr_peak_nits",
+        page: Page::Picture,
+        label: "HDR peak brightness (nits)",
+        about: "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
+        target: Target::HdrPeakNits,
+        choices: &[
+            c("400", 400.0),
+            c("600", 600.0),
+            c("800", 800.0),
+            c("1000", 1000.0),
+            c("1500", 1500.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Start("the display's peak brightness is told to the title once at start"),
+        env: Some("LARP_HDR_MAX_NITS"),
     },
     Setting {
         key: "frame_rate",
@@ -772,6 +824,28 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_PANEL_SCALE"),
     },
+    Setting {
+        key: "language",
+        page: Page::Picture,
+        label: "Language",
+        about: "Display language of the F10 menu. Takes effect immediately; text with no translation stays in English.",
+        target: Target::Language,
+        choices: &[
+            c("en", 0.0),
+            c("de", 1.0),
+            c("fr", 2.0),
+            c("pl", 3.0),
+            c("tr", 4.0),
+            c("zh-CN", 5.0),
+            c("zh-TW", 6.0),
+            c("es", 7.0),
+            c("pt-BR", 8.0),
+            c("ru", 9.0),
+            c("it", 10.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_LANGUAGE"),
+    },
     untested("desired_fps", "Desired frame rate", "A frame rate the title keeps beside the cap; no reader of it was found.", 0x49c, Kind::U32, &[c("30", 30.0), c("40", 40.0), c("60", 60.0)], When::Now),
     untested("directional_shadow_quality", "Sun shadow quality", "Quality of the sun's shadows.", 0x4a0, Kind::I32, QUALITY, When::Reset),
     untested("global_illumination_quality", "Global illumination quality", "Quality of the global illumination.", 0x4a8, Kind::I32, QUALITY, When::Reset),
@@ -970,6 +1044,25 @@ mod tests {
             assert_eq!(s.env, Some(format!("LARP_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(s.about.starts_with("Experimental"), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+        }
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::SETTINGS;
+
+    #[test]
+    fn every_option_has_label_and_about_messages_in_the_catalogues() {
+        // The menu reads `setting.{key}.label` / `.about` from the catalogues
+        // (`locales/*.json`) and falls back to the definition's English text
+        // when a key is missing, so a missing key shows English in every
+        // language. This test makes sure the English catalogue has them all.
+        for s in SETTINGS {
+            for suffix in ["label", "about"] {
+                let key = format!("setting.{}.{suffix}", s.key);
+                assert!(larp_core::i18n::lookup(&key).is_some(), "{key} is missing from the English catalogue");
+            }
         }
     }
 }
