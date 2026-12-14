@@ -135,6 +135,8 @@ mod texture;
 mod titleviews;
 mod planes;
 mod stall;
+#[cfg(feature = "diagnostics")]
+pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
@@ -146,9 +148,9 @@ mod writers;
 
 pub use host::{
     alt_enter, apply_host_native16, ask_display_mode, closes_game_window, display_mode_status,
-    native16_env_override, on_background_thread, on_every_report, on_failure, on_frame_thread,
-    on_report, on_window_gone, on_window_input, probe_device_native16, resolve_host_native16,
-    set_frame_threads, window_input,
+    mesh_shader_support, native16_env_override, on_background_thread, on_every_report, on_failure,
+    on_frame_thread, on_report, on_window_gone, on_window_input, probe_device_native16,
+    require_gameplay_device, resolve_host_native16, set_frame_threads, window_input,
 };
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
