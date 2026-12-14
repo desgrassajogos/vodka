@@ -492,6 +492,9 @@ pub(crate) struct State {
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
     singles: SingleSlots,
+    /// Inline 4-byte-aligned bump-pointer scratch slab for `SLOT_TABLES`
+    /// descriptor-slot lists, avoiding `HostList::scratch` Mutex locks on most table binds.
+    table_slab: TableSlab,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
@@ -1201,12 +1204,71 @@ impl State {
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
+        self.table_slab.clear();
         self.list_views.clear();
         self.byte_views.clear();
         self.own_cache_list = 0;
         self.own_table_cache.clear();
         self.last_list_view = (0, 0, 0);
         self.tables_gone = true;
+    }
+}
+
+/// Size of each scratch slab carved from [`HostList::scratch_words`] for
+/// `SLOT_TABLES` descriptor-slot lists (4 KiB = 1,024 `u32` words per slab).
+const TABLE_SLAB_BYTES: usize = 4 << 10;
+
+/// Inline 4-byte-aligned bump-pointer scratch slab for [`State::place`].
+/// `SLOT_TABLES` reads one `ByteAddressBuffer` SRV from byte 0 (`align = 4`),
+/// so packing consecutive lists at 4-byte alignment avoids per-table
+/// `HostList::scratch` mutex acquisitions.
+#[derive(Default)]
+struct TableSlab {
+    list_id: u64,
+    heap_key: usize,
+    chunk: usize,
+    base_offset: u64,
+    base_ptr: Option<std::ptr::NonNull<u8>>,
+    used: usize,
+    cap: usize,
+    view: u32,
+}
+
+// SAFETY: `base_ptr` points into persistently mapped host upload scratch memory
+// kept alive by the owning `HostList` until `State::reset` / `State::tables_done`,
+// which clear `TableSlab` before or when the list's scratch chunks can be reused.
+unsafe impl Send for TableSlab {}
+
+impl TableSlab {
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.heap_key = 0;
+        self.chunk = 0;
+        self.base_offset = 0;
+        self.base_ptr = None;
+        self.used = 0;
+        self.cap = 0;
+        self.view = 0;
+    }
+
+    /// Bumps `bytes` (non-zero multiple of 4) from the active slab if
+    /// `(list_id, heap_key)` matches and enough space remains.
+    #[inline]
+    fn alloc(&mut self, list_id: u64, heap_key: usize, bytes: usize) -> Option<(usize, u64, *mut u32)> {
+        if bytes == 0 || bytes & 3 != 0 || self.list_id != list_id || self.heap_key != heap_key || self.chunk == 0 {
+            return None;
+        }
+        let base = self.base_ptr?;
+        let next = self.used.checked_add(bytes)?;
+        if next > self.cap {
+            return None;
+        }
+        let at = self.used;
+        self.used = next;
+        // SAFETY: `at + bytes <= self.cap` and `base` covers `self.cap` mapped
+        // bytes inside the active scratch chunk, aligned to 4 bytes (`bytes` is `4 * n`).
+        let ptr = unsafe { base.as_ptr().add(at) }.cast::<u32>();
+        Some((self.chunk, self.base_offset + at as u64, ptr))
     }
 }
 
@@ -3089,6 +3151,7 @@ impl State {
             built_pool,
             lent,
             singles,
+            table_slab,
             list_views,
             byte_views,
             own_cache_list,
@@ -3175,6 +3238,7 @@ impl State {
             built.reuse();
         }
         *singles = SingleSlots::default();
+        table_slab.clear();
         list_views.reuse();
         byte_views.reuse();
         *own_cache_list = 0;
@@ -3728,6 +3792,7 @@ impl State {
     /// Empty trailing lists and compute-only segments pay zero graphics state
     /// setup cost.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.table_slab.clear();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         for block in &mut self.upload_blocks {
@@ -6776,7 +6841,14 @@ impl State {
                 crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = if all_in_target && target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
+        let view = if all_in_target
+            && target != 0
+            && self.table_slab.chunk == target
+            && self.table_slab.heap_key == heap_key
+            && self.table_slab.list_id == list.id()
+        {
+            self.table_slab.view
+        } else if all_in_target && target != 0 && self.last_list_view.0 == heap_key && self.last_list_view.1 == target {
             self.last_list_view.2
         } else {
             match self.list_views.get(&(heap_key, target)) {
@@ -7312,22 +7384,46 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        let bytes = n.checked_mul(4)?;
+        let list_id = list.id();
+        if let Some(hit) = self.table_slab.alloc(list_id, heap_key, bytes) {
+            return Some(hit);
+        }
+        // A direct allocation may advance scratch to another chunk. Never bump backwards.
+        self.table_slab.clear();
+        let alloc_bytes = if bytes > 0 && bytes <= TABLE_SLAB_BYTES { TABLE_SLAB_BYTES } else { bytes };
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_words`.)
-        let Some((buffer, offset, _, to)) = list.scratch_words(n) else {
+        let Some((buffer, offset, _, to)) = list.scratch_words(alloc_bytes / 4) else {
             once!("draw: dropped, no scratch memory for a stage's table lists");
             return None;
         };
         let chunk = buffer.as_raw() as usize;
-        if !(self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk)
-            && !self.list_views.contains_key(&(heap_key, chunk))
-        {
+        let view = if self.last_list_view.0 == heap_key && self.last_list_view.1 == chunk {
+            self.last_list_view.2
+        } else if let Some(&view) = self.list_views.get(&(heap_key, chunk)) {
+            self.last_list_view = (heap_key, chunk, view);
+            view
+        } else {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
             host.raw_at(view, &buffer, 0, width);
             self.list_views.insert((heap_key, chunk), view);
             self.last_list_view = (heap_key, chunk, view);
+            view
+        };
+        if bytes > 0 && bytes <= TABLE_SLAB_BYTES {
+            self.table_slab = TableSlab {
+                list_id,
+                heap_key,
+                chunk,
+                base_offset: offset,
+                base_ptr: std::ptr::NonNull::new(to.cast()),
+                used: bytes,
+                cap: alloc_bytes,
+                view,
+            };
         }
         Some((chunk, offset, to.cast()))
     }
@@ -9819,5 +9915,50 @@ mod lasts_tests {
         cache.clear();
         assert_eq!(cache.key, (0, 0));
         assert!(cache.seen.is_empty());
+    }
+
+    #[test]
+    fn table_slab_bumps_4byte_aligned_and_invalidates_on_list_or_heap_change() {
+        use std::ptr::NonNull;
+        use super::TableSlab;
+
+        let mut backing = [0u32; 16];
+        let mut slab = TableSlab {
+            list_id: 7,
+            heap_key: 0x1000,
+            chunk: 0x2000,
+            base_offset: 256,
+            base_ptr: NonNull::new(backing.as_mut_ptr().cast()),
+            used: 0,
+            cap: 64,
+            view: 99,
+        };
+
+        assert!(slab.alloc(7, 0x1000, 0).is_none());
+        assert!(slab.alloc(7, 0x1000, 3).is_none());
+        assert_eq!(slab.used, 0);
+
+        let (c1, off1, p1) = slab.alloc(7, 0x1000, 12).expect("first alloc fits");
+        assert_eq!((c1, off1), (0x2000, 256));
+        assert_eq!(p1 as usize, backing.as_ptr() as usize);
+
+        let (c2, off2, p2) = slab.alloc(7, 0x1000, 20).expect("second alloc bumps 4B-aligned");
+        assert_eq!((c2, off2), (0x2000, 268));
+        assert_eq!(p2 as usize, backing.as_ptr() as usize + 12);
+
+        assert!(slab.alloc(8, 0x1000, 4).is_none());
+        assert!(slab.alloc(7, 0x1001, 4).is_none());
+        assert_eq!(slab.used, 32);
+
+        assert!(slab.alloc(7, 0x1000, usize::MAX).is_none());
+        assert!(slab.alloc(7, 0x1000, 36).is_none());
+        let (_, off3, _) = slab.alloc(7, 0x1000, 32).expect("exact fit");
+        assert_eq!(off3, 288);
+        assert!(slab.alloc(7, 0x1000, 4).is_none());
+        assert!(slab.alloc(7, 0x1000, 0).is_none());
+
+        slab.clear();
+        assert!(slab.alloc(7, 0x1000, 4).is_none());
+        assert!(slab.base_ptr.is_none());
     }
 }
