@@ -63,6 +63,7 @@ use crate::emit::shader::{
 };
 
 mod amd_branches;
+mod guarded_facts;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -103,6 +104,8 @@ pub const NATIVE_F16: u32 = 32768;
 pub const VALUES: u32 = 65536;
 /// Backward intra-block elision of dead-when-false masked selects (Wave32).
 pub const MASKED_SELECT: u32 = 131072;
+/// Backward demand propagation of dominating branch/select/conjunction facts (`#5974`).
+pub const GUARDED: u32 = 1 << 18;
 /// Intra-block Wave32 dead / redundant `dx.op.barrier` elimination (`LARP_W32_BARRIER_OPT`).
 pub const W34_BARRIERS: u32 = 1 << 22;
 /// The passes over the module.
@@ -119,7 +122,8 @@ pub const MODULE: u32 = DEAD
     | DOM_LOADS
     | LICM
     | VALUES
-    | MASKED_SELECT;
+    | MASKED_SELECT
+    | GUARDED;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
 
@@ -468,8 +472,9 @@ fn inst_key_hash(ctx: &KeyCtx<'_>, i: u32) -> Option<u64> {
             v.hash(&mut h);
         }
         Op::Cmp(p, a, b) => {
+            let (p, a, b) = canonical_cmp(*p, *a, *b);
             h.add(2);
-            h.add(u64::from(*p));
+            h.add(u64::from(p));
             a.hash(&mut h);
             b.hash(&mut h);
         }
@@ -535,7 +540,9 @@ fn inst_key_eq(ctx: &KeyCtx<'_>, a_idx: u32, b_idx: u32) -> bool {
             x1 == x2 && y1 == y2
         }
         (Op::Cast(op1, v1), Op::Cast(op2, v2)) => op1 == op2 && ia.ty == ib.ty && v1 == v2,
-        (Op::Cmp(p1, x1, y1), Op::Cmp(p2, x2, y2)) => p1 == p2 && x1 == x2 && y1 == y2,
+        (Op::Cmp(p1, x1, y1), Op::Cmp(p2, x2, y2)) => {
+            canonical_cmp(*p1, *x1, *y1) == canonical_cmp(*p2, *x2, *y2)
+        }
         (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
         (Op::Extract(x1, n1), Op::Extract(x2, n2)) => x1 == x2 && n1 == n2,
         (Op::Call(f1, args1), Op::Call(f2, args2)) => {
@@ -760,6 +767,58 @@ struct DescriptorValue {
     across_blocks: bool,
 }
 
+/// Whether block `a` dominates block `b` (both reached; see [`Tree::idom`]).
+pub(super) fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
+        return false;
+    }
+    loop {
+        if b == a {
+            return true;
+        }
+        if b == 0 {
+            return false;
+        }
+        let d = idom[b];
+        if d == b || d == usize::MAX {
+            return false;
+        }
+        b = d;
+    }
+}
+
+/// Canonical `(pred, a, b)` for comparison equivalence: symmetric predicates
+/// order operands `a <= b`, and greater-than predicates flip to less-than by
+/// swapping `(a, b)`. Preserves IEEE-754 NaN semantics for every float
+/// predicate (ordered stays ordered, unordered stays unordered).
+fn canonical_cmp(p: u8, a: V, b: V) -> (u8, V, V) {
+    match p {
+        pred::EQ
+        | pred::NE
+        | pred::OEQ
+        | pred::UEQ
+        | pred::ONE
+        | pred::UNE
+        | pred::ORD
+        | pred::UNO => {
+            if b < a {
+                (p, b, a)
+            } else {
+                (p, a, b)
+            }
+        }
+        pred::IUGT => (pred::IULT, b, a),
+        pred::IUGE => (pred::IULE, b, a),
+        pred::SGT => (pred::SLT, b, a),
+        pred::SGE => (pred::SLE, b, a),
+        pred::OGT => (pred::OLT, b, a),
+        pred::OGE => (pred::OLE, b, a),
+        pred::UGT => (pred::ULT, b, a),
+        pred::UGE => (pred::ULE, b, a),
+        _ => (p, a, b),
+    }
+}
+
 /// The comparison that holds exactly when `p` does not (floats 0-15,
 /// integers 32-41).
 fn opposite(p: u8) -> u8 {
@@ -774,7 +833,11 @@ fn opposite(p: u8) -> u8 {
         pred::SGT => pred::SLE,
         pred::SLE => pred::SGT,
         pred::SGE => pred::SLT,
-        _ => pred::SGE,
+        pred::SLT => pred::SGE,
+        _ => {
+            debug_assert!(false, "unexpected icmp predicate {p}");
+            pred::SGE
+        }
     }
 }
 
@@ -1078,6 +1141,9 @@ impl Module {
                 if ped_search && self.fold_ped_search() {
                     ped_search = false;
                     changed = true;
+                }
+                if passes & GUARDED != 0 {
+                    changed |= self.simplify_guarded_uses();
                 }
                 if passes & FOLD != 0 {
                     changed |= self.simplify_select_trees();
@@ -1480,7 +1546,8 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    fn learn(&self, v: V, holds: bool, facts: &mut Facts, depth: u32) {
+    fn learn(&self, repl: &[Option<V>], v: V, holds: bool, facts: &mut Facts, depth: u32) {
+        let v = resolve(repl, v);
         let V::Inst(i) = v else { return };
         if facts.bits[i as usize] != 0 {
             return;
@@ -1494,56 +1561,65 @@ impl Module {
             // Both terms of an `and` that holds hold; neither of an `or`
             // that does not.
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn(a, true, facts, depth - 1);
-                self.learn(b, true, facts, depth - 1);
+                self.learn(repl, a, true, facts, depth - 1);
+                self.learn(repl, b, true, facts, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) => {
+                let (a, b) = (resolve(repl, a), resolve(repl, b));
                 if holds {
                     facts.record_or_pair(a, b);
                 } else {
-                    self.learn(a, false, facts, depth - 1);
-                    self.learn(b, false, facts, depth - 1);
+                    self.learn(repl, a, false, facts, depth - 1);
+                    self.learn(repl, b, false, facts, depth - 1);
                 }
             }
             Op::Bin(Bin::Xor, a, b) => {
+                let (a, b) = (resolve(repl, a), resolve(repl, b));
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
                     (None, Some((1, k))) => (a, k),
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(x, holds != (k != 0), facts, depth - 1);
+                self.learn(repl, x, holds != (k != 0), facts, depth - 1);
             }
             Op::Select(c, t, f) if self.int_bits(self.insts[i as usize].ty) == Some(1) => {
+                let (c, t, f) = (resolve(repl, c), resolve(repl, t), resolve(repl, f));
                 let kt = self.int_k(t).map(|k| k.1);
                 let kf = self.int_k(f).map(|k| k.1);
                 if holds {
                     if kt == Some(0) {
-                        self.learn(c, false, facts, depth - 1);
-                        self.learn(f, true, facts, depth - 1);
+                        self.learn(repl, c, false, facts, depth - 1);
+                        self.learn(repl, f, true, facts, depth - 1);
                     } else if kf == Some(0) {
-                        self.learn(c, true, facts, depth - 1);
-                        self.learn(t, true, facts, depth - 1);
+                        self.learn(repl, c, true, facts, depth - 1);
+                        self.learn(repl, t, true, facts, depth - 1);
                     } else if kt == Some(1) {
                         facts.record_or_pair(c, f);
                     }
                 } else if kt == Some(1) {
-                    self.learn(c, false, facts, depth - 1);
-                    self.learn(f, false, facts, depth - 1);
+                    self.learn(repl, c, false, facts, depth - 1);
+                    self.learn(repl, f, false, facts, depth - 1);
                 } else if kf == Some(1) {
-                    self.learn(c, true, facts, depth - 1);
-                    self.learn(t, false, facts, depth - 1);
+                    self.learn(repl, c, true, facts, depth - 1);
+                    self.learn(repl, t, false, facts, depth - 1);
                 } else if kt == Some(0)
                     && let Some(nf) = self.bool_not(f)
                 {
-                    facts.record_or_pair(c, nf);
+                    facts.record_or_pair(c, resolve(repl, nf));
                 }
             }
-            // The opposite comparison of the same operands.
+            // The comparison itself and its opposite, both canonicalised so
+            // flipped operands (`b > a` vs `a < b`) hit the same entry.
             Op::Cmp(p, a, b) => {
-                let key = (opposite(p), a, b);
-                if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
-                    e.insert(!holds);
-                    facts.compares_undo.push(key);
+                let (a, b) = (resolve(repl, a), resolve(repl, b));
+                for (key, val) in [
+                    (canonical_cmp(p, a, b), holds),
+                    (canonical_cmp(opposite(p), a, b), !holds),
+                ] {
+                    if let std::collections::hash_map::Entry::Vacant(e) = facts.compares.entry(key) {
+                        e.insert(val);
+                        facts.compares_undo.push(key);
+                    }
                 }
             }
             _ => {}
@@ -5655,7 +5731,7 @@ impl Module {
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, 8);
+                self.learn(&repl, c, b == t, &mut facts, 8);
             }
             let has_bits = !facts.bits_undo.is_empty();
             let known_bit = |facts_bits: &[u8], v: V| match v {
@@ -5718,7 +5794,7 @@ impl Module {
                 });
                 if !facts.compares.is_empty()
                     && let Op::Cmp(p, x, y) = self.insts[i as usize].op
-                    && let Some(&holds) = facts.compares.get(&(p, x, y))
+                    && let Some(&holds) = facts.compares.get(&canonical_cmp(p, x, y))
                 {
                     repl[i as usize] = Some(if holds { yes } else { no });
                     changed = true;
