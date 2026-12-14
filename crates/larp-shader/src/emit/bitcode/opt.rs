@@ -1058,6 +1058,11 @@ impl Module {
         self.optimise_placing(passes, VALUES_MIN_MERGED, branches);
     }
 
+    #[cfg(test)]
+    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+        self.optimise_placing(passes, VALUES_MIN_MERGED, branches);
+    }
+
     fn optimise_placing(&mut self, passes: u32, least_merged: usize, branches: AmdBranches) {
         let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
         let mut masked_select_clean = false;
@@ -1166,6 +1171,7 @@ impl Module {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
             self.fold_scaled_integer_guards();
+            self.fold_legacy_product_guards();
             self.merge_linear_blocks();
         }
         if passes & LOADS != 0 {
@@ -1959,6 +1965,12 @@ impl Module {
     fn legacy_product_is_exact(&self, a: V, b: V, single_guard: Option<V>) -> bool {
         if self.is_legacy_square(a, b) {
             return true;
+        }
+        if let Some(g) = single_guard {
+            let other = if g == a { b } else { a };
+            if self.f32_value(other).is_some() && !self.is_pos_normal_f32_const(other) {
+                return false;
+            }
         }
         let pa = self.float_nonneg_info(a);
         if !pa.nonneg_zero {
@@ -4004,39 +4016,6 @@ impl Module {
                             return None;
                         }
                         _ => {}
-                    }
-                }
-                if self.types[ty.0 as usize] == TypeDef::Float
-                    && self.f32_value(t).is_some_and(|k| k.to_bits() == 0)
-                    && let V::Inst(fi) = f
-                    && let Op::Bin(Bin::Mul, ma, mb) = self.insts[fi as usize].op
-                {
-                    let match_zero_cmp = |cv: V| -> Option<V> {
-                        let V::Inst(ci) = cv else { return None };
-                        let Op::Cmp(pred::OEQ, x, y) = self.insts[ci as usize].op else {
-                            return None;
-                        };
-                        if self.f32_value(y) == Some(0.0) {
-                            Some(x)
-                        } else if self.f32_value(x) == Some(0.0) {
-                            Some(y)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(z_arg) = match_zero_cmp(c)
-                        && (z_arg == ma || z_arg == mb)
-                        && self.legacy_product_is_exact(ma, mb, Some(z_arg))
-                    {
-                        return Some(f);
-                    }
-                    if let V::Inst(oi) = c
-                        && let Op::Bin(Bin::Or, c1, c2) = self.insts[oi as usize].op
-                        && let (Some(z1), Some(z2)) = (match_zero_cmp(c1), match_zero_cmp(c2))
-                        && ((z1 == ma && z2 == mb) || (z1 == mb && z2 == ma))
-                        && self.legacy_product_is_exact(ma, mb, None)
-                    {
-                        return Some(f);
                     }
                 }
                 if inner {
@@ -7303,6 +7282,62 @@ impl Module {
                 {
                     let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
                     repl[id as usize] = Some(V::Inst(product));
+                }
+            }
+        }
+        if let Some(repl) = replacements {
+            self.rewrite_values(&repl);
+        }
+    }
+
+    fn fold_legacy_product_guards(&mut self) {
+        let mut replacements = None;
+        let match_zero_cmp = |cv: V| -> Option<V> {
+            let V::Inst(ci) = cv else { return None };
+            let Op::Cmp(pred::OEQ, x, y) = self.insts[ci as usize].op else {
+                return None;
+            };
+            if self.f32_value(y) == Some(0.0) {
+                Some(x)
+            } else if self.f32_value(x) == Some(0.0) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+        for block in &self.blocks {
+            for &id in &block.body {
+                let inst = &self.insts[id as usize];
+                let Op::Select(c, t, f) = inst.op else {
+                    continue;
+                };
+                if self.types[inst.ty.0 as usize] != TypeDef::Float
+                    || !self.f32_value(t).is_some_and(|k| k.to_bits() == 0)
+                {
+                    continue;
+                }
+                let V::Inst(fi) = f else { continue };
+                let Op::Bin(Bin::Mul, ma, mb) = self.insts[fi as usize].op else {
+                    continue;
+                };
+                let matched = if let Some(z_arg) = match_zero_cmp(c)
+                    && (z_arg == ma || z_arg == mb)
+                    && self.legacy_product_is_exact(ma, mb, Some(z_arg))
+                {
+                    true
+                } else if let V::Inst(oi) = c
+                    && let Op::Bin(Bin::Or, c1, c2) = self.insts[oi as usize].op
+                    && let (Some(z1), Some(z2)) = (match_zero_cmp(c1), match_zero_cmp(c2))
+                    && ((z1 == ma && z2 == mb) || (z1 == mb && z2 == ma))
+                    && self.legacy_product_is_exact(ma, mb, None)
+                {
+                    true
+                } else {
+                    false
+                };
+                if matched {
+                    let repl = replacements.get_or_insert_with(|| vec![None; self.insts.len()]);
+                    repl[id as usize] = Some(f);
                 }
             }
         }
@@ -16718,7 +16753,7 @@ mod wave32_opt_tests {
         );
         s.m.terminate(end_b, Term::Ret);
 
-        s.m.optimise_placing(MODULE, 1);
+        s.m.optimise_placing(MODULE, 1, AmdBranches::Off);
         assert!(
             s.m.blocks[then_b].body.is_empty() && s.m.blocks[else_b].body.is_empty(),
             "shared sibling arithmetic should be merged above branches"

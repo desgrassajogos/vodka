@@ -201,7 +201,9 @@ fn place_owned<H: Clone>(
     if !enabled {
         return None;
     }
-    slabs.lock().unwrap_or_else(|e| e.into_inner()).place(size, make)
+    let p = slabs.lock().unwrap_or_else(|e| e.into_inner()).place(size, make);
+    drop(p.gone);
+    p.placed
 }
 
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource

@@ -230,11 +230,7 @@ enum RasterMode {
 }
 
 fn raster_mode(value: Option<&str>) -> RasterMode {
-    match larp_core::switch::word_in(
-        "LARP_B8F3F797_REPLACE",
-        value.map(std::ffi::OsStr::new),
-        &["auto", "1", "on", "force", "true", "0", "off", "skip", "false"],
-    ) {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("0" | "off" | "skip" | "false") => RasterMode::Skip,
         Some("1" | "on" | "force" | "true") => RasterMode::Force,
         _ => RasterMode::Auto,

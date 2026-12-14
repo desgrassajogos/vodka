@@ -9690,11 +9690,6 @@ fn readable(
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let alias = side.alias.map(|source| source as This);
-            if alias.is_some()
-                && let Some(cache) = tex_reads.as_deref_mut()
-            {
-                cache.flush(list);
-            }
             let aliased = alias.is_some_and(|source| crate::texture::alias(list, this, source));
             // Diagnostics: a use of a texture the title fills.
             #[cfg(feature = "diagnostics")]
@@ -9717,11 +9712,7 @@ fn readable(
                 };
                 if !written_here {
                     const SHADER_READ: u32 = 0x40 | 0x80;
-                    if let Some(cache) = tex_reads.as_deref_mut() {
-                        cache.note_shader_read(list, this, copy, batch_tex_reads);
-                    } else {
-                        list.uses(this, copy, SHADER_READ);
-                    }
+                    list.uses(this, copy, SHADER_READ);
                 }
                 // Read again in the list, the note stands until a texture
                 // of the list is written: but a view placed by the title,
@@ -9766,9 +9757,6 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
-                if let Some(cache) = tex_reads {
-                    cache.flush(list);
-                }
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
