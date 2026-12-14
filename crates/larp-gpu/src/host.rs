@@ -16267,6 +16267,25 @@ impl Host {
         larp_shader::emit::host_is_amd()
     }
 
+    /// Whether the host adapter is a discrete NVIDIA GPU.
+    pub(crate) fn is_discrete_nvidia(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| d.VendorId == 0x10de && d.DedicatedVideoMemory > 0)
+    }
+
+    /// Turing uses the original raster classifier on both Windows and Wine.
+    pub(crate) fn is_nvidia_turing(&self) -> bool {
+        let Some(adapter) = self.adapter.as_ref() else { return false };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { return false };
+        if desc.VendorId != 0x10de {
+            return false;
+        }
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        is_nvidia_turing_adapter(desc.DeviceId, &String::from_utf16_lossy(&desc.Description[..end]))
+    }
+
     /// The host adapter's dedicated video memory in bytes (its physical
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s
     /// budget this does not move with other processes or `--card-budget`.
@@ -18497,5 +18516,72 @@ mod removal_report_tests {
         assert!(text.contains("; command 3 (op 42 DispatchMesh): first"), "{text}");
         assert!(text.contains("; command 5 (op 42 DispatchMesh): second"), "{text}");
         assert!(!text.contains("command 7"), "{text}");
+    }
+}
+
+/// Classify a known NVIDIA adapter. Some translation layers expose only the model name.
+pub(crate) fn is_nvidia_turing_adapter(device_id: u32, description: &str) -> bool {
+    // TU10x, TU117 and TU116. Do not absorb the intervening GA100 IDs.
+    if matches!(device_id, 0x1e00..=0x1fff | 0x2100..=0x21ff) {
+        return true;
+    }
+    let name = description.to_ascii_uppercase();
+    let tokens = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty());
+    if tokens.clone().any(|w| matches!(w, "ADA" | "BLACKWELL" | "AMPERE")) {
+        return false;
+    }
+    let mut prev = "";
+    let mut family = "";
+    for word in tokens {
+        let model = word.strip_suffix("TI").or_else(|| word.strip_suffix("SUPER")).unwrap_or(word);
+        if (prev == "RTX" && matches!(model, "2060" | "2070" | "2080"))
+            || (prev == "GTX" && word.starts_with("16")
+                && word.as_bytes().get(2..4).is_some_and(|digits| digits.iter().all(u8::is_ascii_digit)))
+            || (prev == "TITAN" && word == "RTX")
+            || (family == "QUADRO" && prev == "RTX" && matches!(word, "3000" | "4000" | "5000" | "6000" | "8000"))
+            || matches!(word, "MX450" | "MX550" | "T4" | "T400" | "T500" | "T550" | "T600" | "T1000" | "T1200" | "T2000")
+        {
+            return true;
+        }
+        family = prev;
+        prev = word;
+    }
+    false
+}
+
+#[cfg(test)]
+mod turing_tests {
+    use super::is_nvidia_turing_adapter as turing;
+
+    #[test]
+    fn rtx_2050_is_ampere_even_without_a_device_id() {
+        for id in [0, 0x25a9, 0x25ad, 0x25ed] {
+            assert!(!turing(id, "NVIDIA GeForce RTX 2050"), "{id:x}");
+        }
+    }
+
+    #[test]
+    fn turing_ids_and_name_fallback() {
+        for id in [0x1e00, 0x1e87, 0x1f06, 0x1f82, 0x2184, 0x21ff] {
+            assert!(turing(id, ""), "{id:x}");
+        }
+        for name in [
+            "GeForce MX450", "GeForce MX550", "NVIDIA T500", "NVIDIA T550", "T1200 Laptop GPU",
+            "RTX 2060SUPER", "RTX 2070 Max-Q", "RTX 2080 Ti",
+            "NVIDIA GeForce RTX 2060 SUPER", "rtx 2080ti", "GTX 1650", "GTX 1660 Ti", "TITAN RTX",
+            "Quadro RTX 3000", "Quadro RTX 4000", "Quadro RTX 5000", "Quadro RTX 6000", "Quadro RTX 8000",
+            "NVIDIA T400", "NVIDIA T600", "NVIDIA T1000 8GB", "Quadro T2000", "Tesla T4", "NVIDIA T4",
+        ] {
+            assert!(turing(0, name), "{name}");
+        }
+        for name in [
+            "", "NVIDIA A100", "GTX 1080 Ti", "RTX 3080", "RTX 4090", "RTX 5090", "RTX 4000 Ada", "RTX 5000 Ada",
+            "T5000", "T5500", "T12000", "MX4500", "MX5500", "RTX 20600", "NVIDIA GeForce RTX 2050",
+            "Quadro RTX 4000 Ada Generation", "RTX 5000", "T4000", "T40", "RTX 20", "RTX A2000",
+        ] {
+            for id in [0, 0x1dff, 0x20b0, 0x2200, 0x2b85] {
+                assert!(!turing(id, name), "{id:x} {name}");
+            }
+        }
     }
 }

@@ -2878,7 +2878,24 @@ fn lds_use(inst: &Inst) -> LdsUse {
 /// every block, which then holds all the accesses). `meet`: [`lds_meetings`]. The program's
 /// `s_barrier` in such a block counts as a meeting kept; the barriers the lowering adds for its
 /// own dwords (`group_sync`) do not count.
-fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>) -> LdsLeft {
+fn returnless_comm_lds_atomic(inst: &Inst) -> Option<&'static str> {
+    if !matches!(inst.fields, Fields::Ds { gds: false, dst: None, .. }) || !inst.writes.is_empty() {
+        return None;
+    }
+    match inst.name() {
+        op @ ("ds_add_u32"
+        | "ds_min_i32"
+        | "ds_max_i32"
+        | "ds_min_u32"
+        | "ds_max_u32"
+        | "ds_and_b32"
+        | "ds_or_b32"
+        | "ds_xor_b32") => Some(op),
+        _ => None,
+    }
+}
+
+fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meetings]>, w32_opt: bool) -> LdsLeft {
     let n = p.blocks.len().min(st.exits.len()).min(all.len());
     let none = Meetings::default();
     let meet_at = |b: usize| meet.map_or(none, |m| m.get(b).copied().unwrap_or(none));
@@ -2908,18 +2925,43 @@ fn lds_left_out(p: &Program, st: &Structured, all: &[bool], meet: Option<&[Meeti
             }
             dirty = false;
         }
+        let mut last_comm_atomic: Option<&'static str> = None;
         for (i, inst) in p.blocks[b].insts.iter().enumerate() {
             let lowered = !inside[b].contains(&i);
             match lds_use(inst) {
-                LdsUse::Write => dirty = true,
+                LdsUse::Write => {
+                    if w32_opt && lowered && own(b)
+                        && let Some(op) = returnless_comm_lds_atomic(inst)
+                    {
+                        if last_comm_atomic == Some(op)
+                            && let Some(l) = left.as_deref_mut()
+                        {
+                            l.reads.insert((b, i));
+                        }
+                        last_comm_atomic = Some(op);
+                    } else {
+                        last_comm_atomic = None;
+                    }
+                    dirty = true;
+                }
                 LdsUse::Read if lowered && own(b) => {
                     if !dirty && let Some(l) = left.as_deref_mut() {
                         l.reads.insert((b, i));
                     }
                     dirty = false;
+                    last_comm_atomic = None;
                 }
-                LdsUse::Barrier if lowered && all[b] => dirty = false,
-                _ => {}
+                LdsUse::Read => {
+                    last_comm_atomic = None;
+                }
+                LdsUse::Barrier if lowered && all[b] => {
+                    dirty = false;
+                    last_comm_atomic = None;
+                }
+                LdsUse::Barrier => {
+                    last_comm_atomic = None;
+                }
+                LdsUse::None => {}
             }
         }
         if m.exit {
@@ -3919,7 +3961,7 @@ impl<'a> Lower<'a> {
                                     Some((blocks, meet)) => (&blocks[..], Some(&meet[..])),
                                     None => (&all[..], None),
                                 };
-                                lds_left = lds_left_out(p, x.st, blocks, meet);
+                                lds_left = lds_left_out(p, x.st, blocks, meet, super::w32_barrier_opt());
                             }
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
@@ -12809,7 +12851,15 @@ impl<'a> Lower<'a> {
                     }),
                     _ => self.exchange.is_some(),
                 };
-                if alike && self.alike.is_some() && v.dpp.is_none() && v.sdwa.is_none() {
+                if alike
+                    && (self.alike.is_some()
+                        || (super::w32_barrier_opt()
+                            && guard.is_none()
+                            && self.all_lanes(self.cur_ir)
+                            && matches!(v.src.first(), Some(Operand::Vector { .. }))))
+                    && v.dpp.is_none()
+                    && v.sdwa.is_none()
+                {
                     // Every lane of the console wave holds the same there (`alike`), inside
                     // EXEC or not: the first lane's value is this lane's own. No other lane
                     // is asked, so it does not matter which lanes the host runs together.

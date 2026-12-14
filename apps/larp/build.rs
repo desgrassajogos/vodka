@@ -215,14 +215,26 @@ fn replacements() {
         if !matches!(kind, "hlsl" | "views" | "interface") {
             continue;
         }
+        let raster_wave = kind == "hlsl" && name == "b8f3f7979d6bbc50.compute.wave";
+        let (name, target_dir) = if raster_wave {
+            ("b8f3f7979d6bbc50.compute", out.join("raster-wave"))
+        } else {
+            (name, out.clone())
+        };
+        if raster_wave {
+            std::fs::create_dir_all(&target_dir).unwrap_or_else(|e| panic!("{}: {e}", target_dir.display()));
+            println!("cargo:rerun-if-changed={}", target_dir.display());
+        }
         let Some(profile) = profile(name) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
         let from = modified(path);
         let extension = if kind == "hlsl" { "dxil" } else { kind };
-        let to = out.join(format!("{name}.{extension}"));
-        built.push(to.clone());
+        let to = target_dir.join(format!("{name}.{extension}"));
+        if !raster_wave {
+            built.push(to.clone());
+        }
         if kind != "hlsl" {
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)

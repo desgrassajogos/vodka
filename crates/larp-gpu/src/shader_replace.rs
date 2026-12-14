@@ -211,10 +211,48 @@ pub(crate) fn needs_shadow_od(vendor: u32, wine: bool, name: &str, umd: impl FnO
     })
 }
 
+const RASTER: ReplacementKey = (ReplacementHash(0xb8f3_f797_9d6b_bc50), "compute");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RasterMode {
+    Auto,
+    Force,
+    Skip,
+}
+
+fn raster_mode(value: Option<&str>) -> RasterMode {
+    match larp_core::switch::word_in(
+        "LARP_B8F3F797_REPLACE",
+        value.map(std::ffi::OsStr::new),
+        &["auto", "1", "on", "force", "true", "0", "off", "skip", "false"],
+    ) {
+        Some("0" | "off" | "skip" | "false") => RasterMode::Skip,
+        Some("1" | "on" | "force" | "true") => RasterMode::Force,
+        _ => RasterMode::Auto,
+    }
+}
+
+fn raster_mode_now() -> RasterMode {
+    let value = std::env::var("LARP_B8F3F797_REPLACE").ok();
+    raster_mode(value.as_deref())
+}
+
+fn use_raster_wave_now() -> bool {
+    match raster_mode_now() {
+        RasterMode::Skip | RasterMode::Force => raster_mode_now() == RasterMode::Force,
+        RasterMode::Auto => {
+            let host = crate::host::host();
+            host.is_some_and(|h| h.is_discrete_nvidia() && !h.is_nvidia_turing())
+                && larp_shader::emit::host_uses_wave32()
+        }
+    }
+}
+
 struct Replacements {
     files: HashMap<ReplacementKey, File>,
     // The folder opens before adapter selection. Only the affected host reads this file.
     shadow_od: OnceLock<Option<File>>,
+    raster_wave: OnceLock<Option<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -285,6 +323,33 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
+        if key == RASTER {
+            match raster_mode_now() {
+                RasterMode::Skip => return None,
+                RasterMode::Force => {}
+                RasterMode::Auto => {
+                    if !use_raster_wave_now() {
+                        return Some(base);
+                    }
+                }
+            }
+            if let Some(wave) = self.raster_wave.get_or_init(|| {
+                let path = base.path.parent()?.join("raster-wave").join(base.path.file_name()?);
+                match load(&path) {
+                    Ok((_, mut w)) => {
+                        w.views.clone_from(&base.views);
+                        w.interface.clone_from(&base.interface);
+                        w.heap = base.heap;
+                        tracing::info!(file = %path.display(), "Wave32 NVIDIA: using wave-parameterized raster classifier");
+                        Some(w)
+                    }
+                    Err(_) => None,
+                }
+            }).as_ref() {
+                return Some(wave);
+            }
+            return Some(base);
+        }
         if !self.needs_sidecar(key, use_od) {
             return Some(base);
         }
@@ -470,7 +535,7 @@ fn read(dir: &Path) -> Result<Replacements, String> {
         refused,
         "shader replacements: folder read"
     );
-    Ok(Replacements { files, shadow_od: OnceLock::new() })
+    Ok(Replacements { files, shadow_od: OnceLock::new(), raster_wave: OnceLock::new() })
 }
 
 /// The (hash, stage name, stage) a file of the folder is for, by its name:
@@ -1115,6 +1180,7 @@ mod tests {
         let folder = |base, od: Option<u8>| Replacements {
             files: [(SHADOW, file(base)), (pixel, file(3)), (other, file(4))].into(),
             shadow_od: od.map_or_else(OnceLock::new, |byte| OnceLock::from(Some(file(byte)))),
+            raster_wave: OnceLock::new(),
         };
         let mut structured = folder(1, None);
         let base = structured.files.get_mut(&SHADOW).unwrap();
