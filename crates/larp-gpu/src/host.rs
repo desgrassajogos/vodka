@@ -17642,22 +17642,6 @@ pub(crate) fn order_uav_inputs<'a>(list: &ID3D12GraphicsCommandList, inputs: imp
     }
 }
 
-/// A resource-scoped legacy UAV barrier for `resource` (borrowing `resource`
-/// for the duration of the `ResourceBarrier` call), avoiding a full-GPU
-/// `pResource = NULL` pipeline drain.
-pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: a borrowed pointer; the barrier never releases it.
-                pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
-            }),
-        },
-    }
-}
-
 /// What the input side (`larp-hle` gameinput's mouse and keyboard) does
 /// with a window message: `Some(result)` when it handled it (the procedure
 /// returns that), `None` to go on.

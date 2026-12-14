@@ -1983,8 +1983,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     })
 }
 
-const ACCESS_RENDER_TARGET: u32 = 0x8;
-
 /// Whether title entry `r` on host texture `texture` takes it out of the
 /// undefined layout with the discard flag straight into a layout the title
 /// only reads it in, on a render target placed in an alias pool's heap

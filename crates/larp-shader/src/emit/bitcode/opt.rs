@@ -2749,7 +2749,7 @@ impl Module {
         }
         if passes & VALUES != 0 && self.blocks.len() > 1 {
             let effects = self.effects();
-            self.place_shared_values(passes, &effects, least_merged);
+            self.place_shared_values(passes, cfg, &effects, least_merged);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -10971,7 +10971,7 @@ impl Module {
                             insertions.push((first_pos, umax_id));
                             acc = V::Inst(umax_id);
                         }
-                        if let Some(shift) = min_cand.umax_shift {
+                        if let Some(shift) = min_cand.shift_guard {
                             let sum_id = self.insts.len() as u32;
                             self.insts.push(Inst {
                                 ty: i32_ty,
@@ -15191,6 +15191,7 @@ impl Module {
     fn place_shared_values(
         &mut self,
         passes: u32,
+        cfg: OptConfig,
         effects: &[Effect],
         least_merged: usize,
     ) -> bool {
@@ -15204,21 +15205,21 @@ impl Module {
             self.funcs.clone(),
             self.mds.clone(),
         );
-        if !self.place_values(passes, effects) {
+        if !self.place_values(passes, cfg, effects) {
             return false;
         }
-        self.merge(passes & (REUSE | FIXED));
+        self.merge(passes & (REUSE | FIXED), cfg);
         let after = self.live_count(effects);
         let merged = before.saturating_sub(after);
         if merged < least_merged || merged * 100 < before * VALUES_MIN_SHARE {
             (self.insts, self.blocks, self.funcs, self.mds) = saved;
             return false;
         }
-        self.merge(passes);
+        self.merge(passes, cfg);
         true
     }
 
-    fn place_values(&mut self, passes: u32, effects: &[Effect]) -> bool {
+    fn place_values(&mut self, passes: u32, cfg: OptConfig, effects: &[Effect]) -> bool {
         let n = self.blocks.len();
         let tree = self.dominator_tree();
         let mut loops = vec![0u64; n];
@@ -15292,7 +15293,7 @@ impl Module {
             self.blocks[b].body = keep;
         }
         if changed {
-            self.merge(passes & (REUSE | FIXED));
+            self.merge(passes & (REUSE | FIXED), cfg);
         }
         let mut def_block = block_of(self);
         let mut readers: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
@@ -15391,7 +15392,14 @@ impl Module {
         let inst = &self.insts[id as usize];
         match &inst.op {
             Op::Bin(op, _, b) => match op {
-                Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => true,
+                Bin::Add
+                | Bin::Sub
+                | Bin::Mul
+                | Bin::ExactAdd
+                | Bin::ExactMul
+                | Bin::And
+                | Bin::Or
+                | Bin::Xor => true,
                 Bin::UDiv | Bin::SDiv => {
                     matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double)
                 }
@@ -17016,9 +17024,13 @@ mod tests {
         let handle = s.root_srv_handle(3);
         let i32_t = s.t.i32;
         let ptr_base = s.m.global("base", s.t.i32, 3);
-        let base = s.m.load(b, ptr_base);
+        let base_raw = s.m.load(b, ptr_base);
+        let k_base_mask = s.m.i32(0x0fff_fff0);
+        let base = s.m.bin(b, Bin::And, base_raw, k_base_mask);
         let ptr_shift = s.m.global("shift", s.t.i32, 3);
-        let shift = s.m.load(b, ptr_shift);
+        let shift_raw = s.m.load(b, ptr_shift);
+        let k_shift_mask = s.m.i32(0x00ff_fff0);
+        let shift = s.m.bin(b, Bin::And, shift_raw, k_shift_mask);
         let k39 = s.m.i32(39);
         let bin_ty = s.m.func_ty(i32_t, vec![i32_t; 3]);
         let bin_f = s.m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);

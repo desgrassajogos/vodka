@@ -4954,7 +4954,6 @@ impl State {
     /// layouts it needs), unless the list's last uses are as the last note
     /// of these targets left them.
     fn targets_used(&mut self, list: &HostList) {
-        self.tex_reads.flush(list);
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         const RENDER_TARGET: u32 = 0x4;
@@ -8350,7 +8349,6 @@ impl State {
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         let out = self.stage_lists_inner(list, t, plan, compute, list_ctx, made, scratch);
-        self.tex_reads.flush(list);
         out
     }
 
@@ -8853,7 +8851,6 @@ impl State {
         halves: &[u32],
     ) -> Option<()> {
         let out = self.stand_inner(list, host, heap, heap_key, staged_here, table_info, now, reads, built, snapshot, halves);
-        self.tex_reads.flush(list);
         out
     }
 

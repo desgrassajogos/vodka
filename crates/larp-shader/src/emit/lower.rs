@@ -7269,18 +7269,22 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
+        let feeds_class_check = inst
+            .writes
+            .iter()
+            .any(|&(_, v)| self.class_check_cone.contains(&v));
         let fast_mul = super::shader_opt() & super::FAST_MUL_LEGACY != 0;
         let a_non_fin = self.s.m.may_be_non_finite(a, 3);
         let b_non_fin = self.s.m.may_be_non_finite(b, 3);
         let host = fast_mul && !a_non_fin && !b_non_fin;
-        let fast = host && !self.has_class_check;
+        let fast = host && !feeds_class_check;
         if fast {
             return self.s.m.bin(c, Bin::Mul, a, b);
         }
         // When exactly one factor is finite (cannot be ±Inf/NaN) and there are
         // no float class checks, `finite * ±0.0` is already `±0.0`, so only
         // `finite == 0.0` can collide with a non-finite partner (`0 * Inf`).
-        if fast_mul && !self.has_class_check && (a_non_fin != b_non_fin) {
+        if fast_mul && !feeds_class_check && (a_non_fin != b_non_fin) {
             let finite_op = if !a_non_fin { a } else { b };
             let product = self.s.m.bin(c, Bin::Mul, a, b);
             if self.s.m.float_k(finite_op).is_some_and(|k| k.is_finite() && k != 0.0) {
