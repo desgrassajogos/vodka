@@ -250,8 +250,8 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
     larp_core::logging::init();
-    // The display language of the F10 menu: `LARP_LANGUAGE`, else English.
-    larp_core::i18n::initialize(None);
+    // The display language of the F10 menu: `LARP_LANGUAGE`, else the OS language (`auto`).
+    larp_core::i18n::initialize(Some("auto"));
     // The baseline launcher inspects this marker before starting a v3 binary
     // on older CPUs. Leave custom builds targeting a lower baseline alone.
     #[cfg(all(

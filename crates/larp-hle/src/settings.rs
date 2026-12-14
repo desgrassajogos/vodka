@@ -347,9 +347,8 @@ fn ours(target: Target, value: Option<f64>) {
             const LANGUAGE_TAGS: [&str; 11] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANGUAGE_TAGS.get(v as usize).copied(),
-                // `auto` (the file or the variable): the system's language.
-                Some(_) => Some("auto"),
-                None => None,
+                // `auto` (the file, variable, or default): the system's language.
+                Some(_) | None => Some("auto"),
             };
             larp_core::i18n::set_language(tag);
         }

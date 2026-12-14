@@ -106,14 +106,14 @@ mod w32_switch_tests {
     use super::*;
 
     #[test]
-    fn w32_barrier_opt_defaults_off_and_honors_enable_values() {
-        assert!(!w32_requested(None));
-        assert!(!w32_requested(Some("".as_ref())));
+    fn w32_barrier_opt_defaults_on_and_honors_disable_values() {
+        assert!(w32_requested(None));
+        assert!(w32_requested(Some("".as_ref())));
         assert!(!w32_requested(Some("0".as_ref())));
         assert!(!w32_requested(Some("off".as_ref())));
         assert!(!w32_requested(Some("FALSE".as_ref())));
         assert!(!w32_requested(Some(" no ".as_ref())));
-        assert!(!w32_requested(Some("invalid".as_ref())));
+        assert!(w32_requested(Some("invalid".as_ref())));
         assert!(w32_requested(Some("1".as_ref())));
         assert!(w32_requested(Some("on".as_ref())));
         assert!(w32_requested(Some("TRUE".as_ref())));
@@ -242,9 +242,9 @@ pub fn loop_report() -> bool {
 }
 
 fn w32_requested(value: Option<&std::ffi::OsStr>) -> bool {
-    value
+    !value
         .and_then(|v| v.to_str())
-        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 #[cfg(test)]
@@ -252,7 +252,7 @@ thread_local! {
     pub(crate) static TEST_W32_BARRIER_OPT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
+/// `LARP_W32_BARRIER_OPT` (default on; `0`/`off`/`false`/`no` disables):
 /// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
 /// elimination.
 pub fn w32_barrier_opt() -> bool {
