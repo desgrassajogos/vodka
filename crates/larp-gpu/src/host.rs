@@ -680,15 +680,20 @@ pub fn probe_device_native16(device: &ID3D12Device) -> bool {
     }
 }
 
-/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
-pub(crate) fn available_physical_ram() -> Option<u64> {
+/// Available and total physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+fn physical_ram() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: a sized structure.
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    ok.then_some((m.ullAvailPhys, m.ullTotalPhys))
+}
+
+/// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn available_physical_ram() -> Option<u64> {
+    physical_ram().map(|(avail, _)| avail)
 }
 
 /// The commit headroom on the host in bytes: the memory the system could
@@ -707,11 +712,12 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
     ok.then_some(m.ullAvailPageFile)
 }
 
-/// Optional card mirrors only. Adapted from dazacode's VODKA #919
-/// (LarpCity #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
-/// count. A system-only mirror can itself need a CPU snapshot on writes.
-fn host_ram_floor_mb(value: Option<&str>) -> u64 {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(1 << 26)
+/// The least free physical RAM, in MiB, for making new host copies
+/// (`LARP_HOST_RAM_FLOOR_MB`, default 1536 on <= 16 GiB hosts, else 768;
+/// `0` turns the gate off). Adapted from LarpCity #4174 / #1162.
+fn host_ram_floor_mb(value: Option<&str>, total_phys: Option<u64>) -> u64 {
+    let default = if total_phys.is_some_and(|b| b <= 16 << 30) { 1536 } else { 768 };
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default).min(1 << 26)
 }
 
 static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
@@ -721,7 +727,10 @@ static SHADOW_RAM_LOW: AtomicBool = AtomicBool::new(false);
 /// so the gate can reopen. A failed query leaves placement unrestricted.
 pub(crate) fn sample_shadow_ram(have_windows: bool) -> Option<u64> {
     static FLOOR: OnceLock<u64> = OnceLock::new();
-    let floor = *FLOOR.get_or_init(|| host_ram_floor_mb(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref()));
+    let floor = *FLOOR.get_or_init(|| {
+        let total_phys = physical_ram().map(|(_, total)| total);
+        host_ram_floor_mb(std::env::var("LARP_HOST_RAM_FLOOR_MB").ok().as_deref(), total_phys)
+    });
     update_shadow_ram(&SHADOW_RAM_LOW, floor, have_windows, available_physical_ram)
 }
 
@@ -754,11 +763,13 @@ mod host_ram_tests {
 
     #[test]
     fn floor_is_opt_in_and_bounded() {
-        for value in [None, Some(""), Some("bad"), Some("-1"), Some(" 0 ")] {
-            assert_eq!(host_ram_floor_mb(value), 0);
-        }
-        assert_eq!(host_ram_floor_mb(Some(" 768 ")), 768);
-        assert_eq!(host_ram_floor_mb(Some("999999999")), 1 << 26);
+        assert_eq!(host_ram_floor_mb(None, Some(16 << 30)), 1536);
+        assert_eq!(host_ram_floor_mb(None, Some(32 << 30)), 768);
+        assert_eq!(host_ram_floor_mb(Some(" 0 "), Some(16 << 30)), 0);
+        assert_eq!(host_ram_floor_mb(Some("bad"), Some(16 << 30)), 1536);
+        assert_eq!(host_ram_floor_mb(Some("bad"), Some(32 << 30)), 768);
+        assert_eq!(host_ram_floor_mb(Some(" 512 "), Some(16 << 30)), 512);
+        assert_eq!(host_ram_floor_mb(Some("999999999"), Some(16 << 30)), 1 << 26);
     }
 
     #[test]

@@ -264,6 +264,20 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
         });
         return None;
     };
+    if !shared {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESIDENCY_PRIORITY_HIGH, ID3D12Device1, ID3D12Pageable,
+        };
+        use windows::core::Interface;
+        if let Ok(dev1) = host.device.cast::<ID3D12Device1>()
+            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
+        {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: single valid heap pageable and matching priority pointer.
+            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+        }
+    }
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || if shared { "shared buffer copies".to_owned() } else { "GPU buffer copies".to_owned() });
     tracing::debug!(

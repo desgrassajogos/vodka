@@ -1081,6 +1081,57 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// A picture the title's thread put into the swap chain's buffer and
+    /// left for [`pacer`] to present ([`Owed`]).
+    owed: Owed,
+}
+
+/// A present the title's thread owes: it records a picture's copy into the
+/// swap chain's current buffer and sends it, and leaves the swap chain's
+/// `Present`, which blocks while the swap chain holds its most frames, to
+/// [`pacer`]. Adapted from LarpCity #5697 (`167133e7`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Owed {
+    None,
+    Recorded,
+    Presenting,
+}
+
+fn owed_after_recording(pacing: bool) -> Owed {
+    if pacing { Owed::None } else { Owed::Recorded }
+}
+
+/// Told when an owed present ([`Owed`]) is done.
+static OWED: Condvar = Condvar::new();
+
+thread_local! {
+    /// Whether this thread is the pacer's.
+    static PACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn present_to(swap_chain: &IDXGISwapChain3) {
+    let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+    let (sync_interval, flags) = crate::host::present_params();
+    // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+    crate::host::presented(unsafe { swap_chain.Present(sync_interval, flags) });
+    PRESENTED.fetch_add(1, Relaxed);
+}
+
+fn settled(mut presenting: MutexGuard<'static, Option<Presenting>>) -> MutexGuard<'static, Option<Presenting>> {
+    loop {
+        match presenting.as_ref().map(|p| p.owed) {
+            Some(Owed::Recorded) => {
+                if let Some(p) = presenting.as_mut() {
+                    p.owed = Owed::None;
+                    p.present();
+                }
+            }
+            Some(Owed::Presenting) => {
+                presenting = OWED.wait(presenting).unwrap_or_else(|e| e.into_inner());
+            }
+            _ => return presenting,
+        }
+    }
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1115,6 +1166,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            owed: Owed::None,
         })
     }
 
@@ -1189,6 +1241,12 @@ impl Presenting {
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
+        let pacing = PACING.with(std::cell::Cell::get);
+        debug_assert_ne!(self.owed, Owed::Presenting);
+        if self.owed == Owed::Recorded {
+            self.owed = Owed::None;
+            self.present();
+        }
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1242,16 +1300,17 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.owed = owed_after_recording(pacing);
+            if self.owed == Owed::None {
+                self.present();
+            } else {
+                WAITING.notify_one();
+            }
         }
     }
 
     fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
-        PRESENTED.fetch_add(1, Relaxed);
+        present_to(&self.swap_chain);
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1266,6 +1325,10 @@ impl Presenting {
                 Shown::Kept => {
                     LATE.fetch_add(1, Relaxed);
                     self.show(host, Shown::Kept);
+                    if self.owed == Owed::Recorded {
+                        self.owed = Owed::None;
+                        self.present();
+                    }
                 }
             }
         }
@@ -1479,7 +1542,7 @@ pub(crate) fn present(
     if target.0 == Generator::Dlss {
         {
             // The layer's own generation (FSR's) goes off first.
-            let mut presenting = held(&PRESENTING);
+            let mut presenting = settled(held(&PRESENTING));
             if running() == Some(Generator::Fsr) {
                 switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
             } else {
@@ -1494,7 +1557,7 @@ pub(crate) fn present(
     } else if crate::streamline::active() && let Some(side) = held(&SL_SIDE).as_mut() {
         side.reap();
     }
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = settled(held(&PRESENTING));
     if target.1 == 0 && generated_each() == 0 {
         drop_finished(&mut presenting);
         return false;
@@ -2238,7 +2301,7 @@ pub(crate) fn before_resize() {
         p.warp_field = None;
         p.field_refused = false;
     }
-    let mut presenting = held(&PRESENTING);
+    let mut presenting = settled(held(&PRESENTING));
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2247,12 +2310,28 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+/// The thread that shows the pictures that wait, each at its time, and
+/// presents what the title's thread owes ([`Owed`]) with the lock let go.
 fn pacer() {
+    PACING.with(|p| p.set(true));
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        if let Some(p) = presenting.as_mut()
+            && p.owed == Owed::Recorded
+        {
+            p.owed = Owed::Presenting;
+            let swap_chain = p.swap_chain.clone();
+            drop(presenting);
+            present_to(&swap_chain);
+            presenting = held(&PRESENTING);
+            if let Some(p) = presenting.as_mut() {
+                p.owed = Owed::None;
+            }
+            OWED.notify_all();
+            continue;
+        }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
@@ -2319,7 +2398,16 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Arc, AtomicBool, COPY_SLOTS, CopySlot, Owed, continuous_interval, copy_slot, dlss_status,
+        owed_after_recording, recent_presents,
+    };
+
+    #[test]
+    fn only_the_title_thread_leaves_its_present_owed() {
+        assert_eq!(owed_after_recording(false), Owed::Recorded);
+        assert_eq!(owed_after_recording(true), Owed::None);
+    }
 
     #[test]
     fn frame_history_ignores_the_old_camera_on_reset_then_resumes_motion() {

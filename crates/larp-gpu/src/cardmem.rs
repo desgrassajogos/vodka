@@ -585,6 +585,14 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     true
 }
 
+/// Read-only headroom check against [`placement_cap`] without mutating `look.placed`.
+pub(crate) fn has_card_headroom(bytes: u64) -> bool {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    let Some(f) = look.figures else { return true };
+    bytes <= placement_room_since(f, look.placed, upscaler_on())
+}
+
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
 }

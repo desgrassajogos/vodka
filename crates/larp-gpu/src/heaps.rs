@@ -525,10 +525,19 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if kind == Kind::Card || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
+        let heap_size = h.size;
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
             return;
         }
-        if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
+        let other_empty = || {
+            pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+        };
+        let keep_spare = if kind == Kind::Card {
+            crate::cardmem::has_card_headroom(heap_size)
+        } else {
+            crate::host::shadow_ram_ok()
+        };
+        if !keep_spare || other_empty() {
             pool.heaps[heap].take()
         } else {
             None
