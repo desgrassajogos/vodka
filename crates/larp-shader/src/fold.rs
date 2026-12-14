@@ -55,13 +55,26 @@ const SCC: u8 = 253;
 const TEMP_VGPRS: u16 = 2;
 
 /// Whether console wave64 compute programs that a 32-lane host would otherwise
-/// lower approximately ("local waves") or refuse are folded: only with
-/// `LARP_WAVE_FOLDED=1` (ported from Darner's `DARNER_WAVE_FOLDED`). Off by
-/// default: a folded program does twice the work per host lane. Part of the
-/// translation: the shader cache keys on it (`crate::SWITCHES`).
+/// lower approximately ("local waves") or refuse are folded: enabled by default
+/// (`LARP_WAVE_FOLDED=0` / `off` / `false` / `no` disables; ported from Darner's
+/// `DARNER_WAVE_FOLDED`). Part of the translation: the shader cache keys on it
+/// (`crate::SWITCHES`).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_FOLDED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FOLDED.get() {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_WAVE_FOLDED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        !std::env::var_os("LARP_WAVE_FOLDED")
+            .and_then(|v| v.into_string().ok())
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
 }
 
 /// Which console half a copy of a vector instruction runs for.

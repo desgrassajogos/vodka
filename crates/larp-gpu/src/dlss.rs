@@ -1488,13 +1488,19 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
 }
 
 /// Keep the DLSS Super Resolution feature resident in VRAM while DLSS Ray
-/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on; set `0`/`off`
-/// to free SR when RR runs). Prevents synchronous NGX feature re-creation
-/// freezes on cutscenes and black fades that briefly drop back from RR to SR
-/// (credit: Xmarc / @recompdev).
+/// Reconstruction is active (`LARP_DLSS_KEEP_SR`: default on only when the card
+/// has >8 GB VRAM, i.e. `!cardmem::share_pool()`; set `1`/`on` or `0`/`off`
+/// to override). On <=8 GB cards, keeping both NGX features resident can push
+/// VRAM into WDDM paging when toggling RR.
 fn keep_sr_with_rr() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+    *KEEP.get_or_init(|| {
+        if std::env::var_os("LARP_DLSS_KEEP_SR").is_some() {
+            crate::enabled_by_default("LARP_DLSS_KEEP_SR")
+        } else {
+            !crate::cardmem::share_pool()
+        }
+    })
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare

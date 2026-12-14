@@ -228,9 +228,11 @@ fn explicit_barrier_in_a_divergent_loop_takes_lane_pairs() {
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
     let io = io::raise(&p, &native).expect("IO");
     with_translation_setting(&lower::TEST_HOST_WAVE32, Some(true), || {
-        let emitted = super::emit(&EMPTY, &native, &p, &st, &io, &res).expect("emit");
-        assert_eq!(emitted, paired(&native, &p));
-        validate(&emitted);
+        with_translation_setting(&crate::fold::TEST_FOLDED, Some(false), || {
+            let emitted = super::emit(&EMPTY, &native, &p, &st, &io, &res).expect("emit");
+            assert_eq!(emitted, paired(&native, &p));
+            validate(&emitted);
+        });
     });
 }
 
