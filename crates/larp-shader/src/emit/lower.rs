@@ -153,6 +153,12 @@ pub(super) fn emit_float_class(
             };
         }
     }
+    if f16
+        && let Some(mask) = s.m.int_value(mask)
+        && let Some(fast) = cmp_class_f16_const(s, c, x, mask as u32)
+    {
+        return fast;
+    }
 
     let k = |s: &mut Shader, v: u32| s.m.i32(v);
     let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
@@ -842,6 +848,161 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+
+/// Exact-product split constants `(hi_bits, lo_bits)` for `a / (2^w - 1)` (`2 <= w <= 16`).
+///
+/// `hi` drops the low `w` mantissa bits of `f32(1 / d)`, leaving `24 - w` significand
+/// bits so `f32(a) * hi` has at most 24 bits (exact, zero rounding error) for every
+/// `|a| < 2^w`. `lo = f32(1.0_f64 / d - f64(hi))`. Together `FMad(fa, hi, fa * lo)`
+/// produces the exact IEEE-754 rounded `a / d` on both fused FMA and unfused mul+add.
+pub(crate) fn norm_quotient_consts(w: u32) -> (u32, u32) {
+    debug_assert!((2..=16).contains(&w));
+    let d = (1u64 << w) - 1;
+    let inv = 1.0_f64 / (d as f64);
+    let hi_bits = (inv as f32).to_bits() & !((1u32 << w) - 1);
+    let hi_f = f32::from_bits(hi_bits);
+    let lo_f = (inv - f64::from(hi_f)) as f32;
+    (hi_bits, lo_f.to_bits())
+}
+
+/// Fast 0-4 op integer bit tests for constant `v_cmp_class_f16` masks,
+/// bit-exact across all 65,536 IEEE-754 f16 bit patterns.
+fn cmp_class_f16_const(s: &mut Shader, c: usize, x: V, raw_mask: u32) -> Option<V> {
+    let m = raw_mask & 0x3FF;
+    const SIGN_BIT: u32 = 0x8000;
+    const ABS_MASK: u32 = 0x7FFF;
+    const INF: u32 = 0x7C00;
+    const MIN_NORM: u32 = 0x0400;
+    const QUIET_BIT: u32 = 0x0200;
+    let emit_abs = |s: &mut Shader| {
+        let km = s.m.i32(ABS_MASK);
+        s.m.bin(c, Bin::And, x, km)
+    };
+    match m {
+        0x000 => return Some(s.m.bool(false)),
+        0x3FF => return Some(s.m.bool(true)),
+        0x3FC => {
+            let a = emit_abs(s);
+            let ki = s.m.i32(INF);
+            return Some(s.m.cmp(c, pred::IULE, a, ki));
+        }
+        0x1F8 => {
+            let a = emit_abs(s);
+            let ki = s.m.i32(INF);
+            return Some(s.m.cmp(c, pred::IULT, a, ki));
+        }
+        0x1FB => {
+            let a = emit_abs(s);
+            let ki = s.m.i32(INF);
+            return Some(s.m.cmp(c, pred::NE, a, ki));
+        }
+        0x39F => {
+            let a = emit_abs(s);
+            let kz = s.m.i32(0);
+            return Some(s.m.cmp(c, pred::NE, a, kz));
+        }
+        _ => {}
+    }
+    let emit_pos = |s: &mut Shader, mask: u32| -> Option<V> {
+        let range = |s: &mut Shader, v: V, lo: u32, len: u32, inclusive: bool| {
+            let shifted = if lo == 0 {
+                v
+            } else {
+                let klo = s.m.i32(lo);
+                s.m.bin(c, Bin::Sub, v, klo)
+            };
+            let klen = s.m.i32(len);
+            s.m.cmp(c, if inclusive { pred::IULE } else { pred::IULT }, shifted, klen)
+        };
+        Some(match mask {
+            0x003 => {
+                let a = emit_abs(s);
+                let ki = s.m.i32(INF);
+                s.m.cmp(c, pred::IUGT, a, ki)
+            }
+            0x002 => {
+                let a = emit_abs(s);
+                let kq = s.m.i32(INF | QUIET_BIT);
+                s.m.cmp(c, pred::IUGE, a, kq)
+            }
+            0x001 => {
+                let a = emit_abs(s);
+                range(s, a, INF + 1, QUIET_BIT - 1, false)
+            }
+            0x204 => {
+                let a = emit_abs(s);
+                let ki = s.m.i32(INF);
+                s.m.cmp(c, pred::EQ, a, ki)
+            }
+            0x207 => {
+                let a = emit_abs(s);
+                let ki = s.m.i32(INF);
+                s.m.cmp(c, pred::IUGE, a, ki)
+            }
+            0x060 => {
+                let a = emit_abs(s);
+                let kz = s.m.i32(0);
+                s.m.cmp(c, pred::EQ, a, kz)
+            }
+            0x040 => {
+                let kz = s.m.i32(0);
+                s.m.cmp(c, pred::EQ, x, kz)
+            }
+            0x020 => {
+                let ks = s.m.i32(SIGN_BIT);
+                s.m.cmp(c, pred::EQ, x, ks)
+            }
+            0x200 => {
+                let ki = s.m.i32(INF);
+                s.m.cmp(c, pred::EQ, x, ki)
+            }
+            0x004 => {
+                let ki = s.m.i32(SIGN_BIT | INF);
+                s.m.cmp(c, pred::EQ, x, ki)
+            }
+            0x108 => {
+                let a = emit_abs(s);
+                range(s, a, MIN_NORM, INF - MIN_NORM, false)
+            }
+            0x090 => {
+                let a = emit_abs(s);
+                range(s, a, 1, MIN_NORM - 1, false)
+            }
+            0x0F0 => {
+                let a = emit_abs(s);
+                let km = s.m.i32(MIN_NORM);
+                s.m.cmp(c, pred::IULT, a, km)
+            }
+            0x30C => {
+                let a = emit_abs(s);
+                range(s, a, MIN_NORM, INF - MIN_NORM, true)
+            }
+            0x1C0 => range(s, x, 0, INF, false),
+            0x3C0 => range(s, x, 0, INF, true),
+            0x180 => range(s, x, 1, INF - 1, false),
+            0x380 => range(s, x, 1, INF, false),
+            0x100 => range(s, x, MIN_NORM, INF - MIN_NORM, false),
+            0x080 => range(s, x, 1, MIN_NORM - 1, false),
+            0x0C0 => range(s, x, 0, MIN_NORM, false),
+            0x038 => range(s, x, SIGN_BIT, INF, false),
+            0x03C => range(s, x, SIGN_BIT, INF, true),
+            0x018 => range(s, x, SIGN_BIT + 1, INF - 1, false),
+            0x01C => range(s, x, SIGN_BIT + 1, INF, false),
+            0x008 => range(s, x, SIGN_BIT | MIN_NORM, INF - MIN_NORM, false),
+            0x010 => range(s, x, SIGN_BIT + 1, MIN_NORM - 1, false),
+            0x030 => range(s, x, SIGN_BIT, MIN_NORM, false),
+            _ => return None,
+        })
+    };
+    if let Some(r) = emit_pos(s, m) {
+        return Some(r);
+    }
+    if let Some(inv) = emit_pos(s, 0x3FF ^ m) {
+        let yes = s.m.bool(true);
+        return Some(s.m.bin(c, Bin::Xor, inv, yes));
+    }
+    None
+}
 
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
@@ -3313,7 +3474,11 @@ pub fn host_uses_wave32() -> bool {
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
     }
-    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    retrying_as_wave32() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+pub(super) fn retrying_as_wave32() -> bool {
+    FORCED_WAVE32.get()
 }
 
 thread_local! {
@@ -9345,20 +9510,11 @@ impl<'a> Lower<'a> {
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
-                // src1: offset in bits 0-4, width in bits 16-22.
+                // src1: offset in bits 0-4, width in bits 16-22 (0..127; widths >= 32
+                // take all remaining bits, so keep the `w >= 32` guard for `s_bfe`).
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
                 let signed = name == "s_bfe_i32";
-                let r = if let Some(k) = self.s.m.int_value(b) {
-                    let k = k as u32;
-                    let off = self.s.m.i32(k & 31);
-                    let w = self.s.m.i32((k >> 16) & 0x7F);
-                    self.bfe(a, off, w, signed)
-                } else {
-                    let (k16, k127) = (self.s.m.i32(16), self.s.m.i32(0x7F));
-                    let w = self.s.m.bin(c, Bin::LShr, b, k16);
-                    let w = self.s.m.bin(c, Bin::And, w, k127);
-                    self.bfe(a, b, w, signed)
-                };
+                let r = self.s_bfe(a, b, signed);
                 (r, None)
             }
             "s_and_b32" | "s_or_b32" | "s_xor_b32" | "s_andn2_b32" | "s_orn2_b32"
@@ -10202,16 +10358,26 @@ impl<'a> Lower<'a> {
             let f32t = self.s.t.f32;
             let x = match numeric {
                 Numeric::Unorm => {
+                    let top = (1u64 << w) - 1;
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                    let max = self.s.m.f32((((1u64 << w) - 1) as f32).to_bits());
-                    let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                    let q = if w <= 16 {
+                        self.norm_quotient_f32(f, w)
+                    } else {
+                        let max = self.s.m.f32((top as f32).to_bits());
+                        self.s.m.bin(c, Bin::SDiv, f, max)
+                    };
                     float(self, q)
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
+                    let top = (1u64 << (w - 1)) - 1;
                     let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
-                    let max = self.s.m.f32((((1u64 << (w - 1)) - 1) as f32).to_bits());
-                    let q = self.s.m.bin(c, Bin::SDiv, f, max);
+                    let q = if w <= 17 {
+                        self.norm_quotient_f32(f, w - 1)
+                    } else {
+                        let max = self.s.m.f32((top as f32).to_bits());
+                        self.s.m.bin(c, Bin::SDiv, f, max)
+                    };
                     let lo = self.s.m.f32((-1.0f32).to_bits());
                     let q = self.binary(35, q, lo);
                     float(self, q)
@@ -10253,6 +10419,95 @@ impl<'a> Lower<'a> {
         }
         out.truncate(channels as usize);
         Ok(out)
+    }
+
+    /// The f32 nearest to `fa / (2^w - 1)` for `w <= 16` and integer `|fa| < 2^w`,
+    /// using an exact-product split `FMad(fa, hi, fa * lo)` (no fast-math flags):
+    /// `hi` drops the low `w` mantissa bits of `1 / d`, so `fa * hi` has at most
+    /// `w + (24 - w) = 24` significand bits and is exact (0 rounding error),
+    /// yielding 0-bit error across all 131,068 codes of `w = 2..=16` on both
+    /// fused FMA and unfused mul+add hardware (`norm_quotient_tests`).
+    fn norm_quotient_f32(&mut self, fa: V, w: u32) -> V {
+        if w <= 1 {
+            return fa;
+        }
+        let c = self.cur;
+        let (hi_bits, lo_bits) = norm_quotient_consts(w);
+        let hi = self.s.m.f32(hi_bits);
+        let lo = self.s.m.f32(lo_bits);
+        let corr = self.s.m.bin(c, Bin::Mul, fa, lo);
+        self.fmad(fa, hi, corr)
+    }
+
+    /// Native 1-op DXIL `Ibfe` (51) / `Ubfe` (52): extracts `width[4:0]` bits
+    /// starting at `off[4:0]` from `a`, sign-extended when `signed` (0 when
+    /// `width[4:0] == 0`; arithmetic/logical shift by `off[4:0]` when
+    /// `width[4:0] + off[4:0] >= 32`). Bit-exact with RDNA2 `v_bfe_u32/i32`.
+    fn bfe_op(&mut self, a: V, off: V, width: V, signed: bool) -> V {
+        let op = if signed { 51 } else { 52 };
+        self.s
+            .op(self.cur, "tertiary.i32", Attr::ReadNone, self.s.t.i32, op, &[width, off, a])
+    }
+
+    /// `s_bfe_u32`/`s_bfe_i32`: `b` holds the offset in bits 0-4 and the width in bits
+    /// 16-22 (0..127). Widths from 32 on take all remaining bits, which
+    /// [`Self::bfe_op`] alone does not (it reads `width[4:0]`).
+    fn s_bfe(&mut self, a: V, b: V, signed: bool) -> V {
+        let c = self.cur;
+        if let Some(bk) = self.s.m.int_value(b) {
+            let bk = bk as u32;
+            let off_k = bk & 31;
+            let w_k = (bk >> 16) & 0x7F;
+            if w_k == 0 {
+                self.s.m.i32(0)
+            } else if w_k >= 32 {
+                let sh = self.s.m.i32(off_k);
+                self.s
+                    .m
+                    .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, sh)
+            } else {
+                let (wk, ok) = (self.s.m.i32(w_k), self.s.m.i32(off_k));
+                self.bfe_op(a, ok, wk, signed)
+            }
+        } else {
+            let (k16, k127, k31, k32) = (
+                self.s.m.i32(16),
+                self.s.m.i32(0x7F),
+                self.s.m.i32(31),
+                self.s.m.i32(32),
+            );
+            let w = self.s.m.bin(c, Bin::LShr, b, k16);
+            let w = self.s.m.bin(c, Bin::And, w, k127);
+            let full = self.s.m.cmp(c, pred::IUGE, w, k32);
+            let off = self.s.m.bin(c, Bin::And, b, k31);
+            let all = self
+                .s
+                .m
+                .bin(c, if signed { Bin::AShr } else { Bin::LShr }, a, off);
+            let part = self.bfe_op(a, off, w, signed);
+            self.s.m.select(c, full, all, part)
+        }
+    }
+
+    /// Truncate (unsigned) or sign-extend (signed) a 24-bit integer operand for `v_mul_*24`.
+    fn trunc24(&mut self, a: V, signed: bool) -> V {
+        if let Some(k) = self.s.m.i32_k(a) {
+            let v = if signed {
+                (((k << 8) as i32) >> 8) as u32
+            } else {
+                k & 0x00FF_FFFF
+            };
+            return self.s.m.i32(v);
+        }
+        let c = self.cur;
+        if signed {
+            let sh = self.s.m.i32(8);
+            let t = self.s.m.bin(c, Bin::Shl, a, sh);
+            self.s.m.bin(c, Bin::AShr, t, sh)
+        } else {
+            let mask = self.s.m.i32(0x00FF_FFFF);
+            self.s.m.bin(c, Bin::And, a, mask)
+        }
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -13608,27 +13863,14 @@ impl<'a> Lower<'a> {
             }
             "v_mul_u32_u24" | "v_mul_i32_i24" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mul_i32_i24" {
-                        Bin::AShr
-                    } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
+                let signed = name == "v_mul_i32_i24";
+                let a = self.trunc24(a, signed);
+                let b = self.trunc24(b, signed);
                 self.s.m.bin(c, Bin::Mul, a, b)
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = match self.s.m.int_value(w) {
-                    Some(k) => self.s.m.i32((k as u32) & 31),
-                    None => m31(self, w),
-                };
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                self.bfe_op(a, off, w, name == "v_bfe_i32")
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
@@ -17769,5 +18011,150 @@ mod class_check_cone_tests {
             .and_then(|i| i.write(Reg::V(5)))
             .expect("mul v5");
         assert!(!cone.contains(&mul_unrelated));
+    }
+}
+
+#[cfg(test)]
+mod norm_quotient_tests {
+    use super::norm_quotient_consts;
+
+    /// Exhaustive 0-bit-error check of `norm_quotient_consts` for ALL 131,068 codes
+    /// across `w = 2..=16`, under BOTH fused FMA and unfused mul+add, plus SNORM symmetry.
+    #[test]
+    fn norm_quotient_exact_product_split_is_bit_exact_for_all_widths_2_to_16() {
+        let mut checked = 0usize;
+        for w in 2..=16u32 {
+            let d = (1u64 << w) - 1;
+            let (hi_bits, lo_bits) = norm_quotient_consts(w);
+            let hi = f32::from_bits(hi_bits);
+            let lo = f32::from_bits(lo_bits);
+            for a in 0..=d {
+                let fa = a as f32;
+                let exact = ((a as f64) / (d as f64)) as f32;
+                let fused = fa.mul_add(hi, fa * lo);
+                let unfused = (fa * hi) + (fa * lo);
+                assert_eq!(
+                    fused.to_bits(),
+                    exact.to_bits(),
+                    "w={w} a={a} fused mismatch: got {:#010x}, want {:#010x}",
+                    fused.to_bits(),
+                    exact.to_bits()
+                );
+                assert_eq!(
+                    unfused.to_bits(),
+                    exact.to_bits(),
+                    "w={w} a={a} unfused mismatch: got {:#010x}, want {:#010x}",
+                    unfused.to_bits(),
+                    exact.to_bits()
+                );
+                if a > 0 {
+                    let nfa = -(a as f32);
+                    let nexact = -exact;
+                    assert_eq!(nfa.mul_add(hi, nfa * lo).to_bits(), nexact.to_bits());
+                    assert_eq!(((nfa * hi) + (nfa * lo)).to_bits(), nexact.to_bits());
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 131_068);
+    }
+}
+
+#[cfg(test)]
+mod cmp_class_tests {
+    fn ref_cmp_class(x: u32, f16: bool, mask: u32) -> bool {
+        let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
+            (10, 15, 0x1F, 0x03FF, 0x0200)
+        } else {
+            (23, 31, 0xFF, 0x7F_FFFF, 0x40_0000)
+        };
+        let e = (x >> exp_sh) & exp_mask;
+        let m = x & mant_mask;
+        let neg = (x >> sign_sh) & 1 != 0;
+        let class = if e == exp_mask && m != 0 {
+            if x & quiet_bit != 0 { 1 } else { 0 }
+        } else {
+            let pos = if e == exp_mask {
+                9
+            } else if e == 0 {
+                if m == 0 { 6 } else { 7 }
+            } else {
+                8
+            };
+            if neg { 11 - pos } else { pos }
+        };
+        ((mask >> class) & 1) != 0
+    }
+
+    fn fast_cmp_class_f16_model(x: u32, raw_mask: u32) -> Option<bool> {
+        let m = raw_mask & 0x3FF;
+        const SIGN_BIT: u32 = 0x8000;
+        const ABS_MASK: u32 = 0x7FFF;
+        const INF: u32 = 0x7C00;
+        const MIN_NORM: u32 = 0x0400;
+        const QUIET_BIT: u32 = 0x0200;
+        let a = x & ABS_MASK;
+        match m {
+            0x000 => return Some(false),
+            0x3FF => return Some(true),
+            0x3FC => return Some(a <= INF),
+            0x1F8 => return Some(a < INF),
+            0x1FB => return Some(a != INF),
+            0x39F => return Some(a != 0),
+            _ => {}
+        }
+        let pos = |mask: u32| -> Option<bool> {
+            Some(match mask {
+                0x003 => a > INF,
+                0x002 => a >= (INF | QUIET_BIT),
+                0x001 => a.wrapping_sub(INF + 1) < QUIET_BIT - 1,
+                0x204 => a == INF,
+                0x207 => a >= INF,
+                0x060 => a == 0,
+                0x040 => x == 0,
+                0x020 => x == SIGN_BIT,
+                0x200 => x == INF,
+                0x004 => x == (SIGN_BIT | INF),
+                0x108 => a.wrapping_sub(MIN_NORM) < INF - MIN_NORM,
+                0x090 => a.wrapping_sub(1) < MIN_NORM - 1,
+                0x0F0 => a < MIN_NORM,
+                0x30C => a.wrapping_sub(MIN_NORM) <= INF - MIN_NORM,
+                0x1C0 => x < INF,
+                0x3C0 => x <= INF,
+                0x180 => x.wrapping_sub(1) < INF - 1,
+                0x380 => x.wrapping_sub(1) < INF,
+                0x100 => x.wrapping_sub(MIN_NORM) < INF - MIN_NORM,
+                0x080 => x.wrapping_sub(1) < MIN_NORM - 1,
+                0x0C0 => x < MIN_NORM,
+                0x038 => x.wrapping_sub(SIGN_BIT) < INF,
+                0x03C => x.wrapping_sub(SIGN_BIT) <= INF,
+                0x018 => x.wrapping_sub(SIGN_BIT + 1) < INF - 1,
+                0x01C => x.wrapping_sub(SIGN_BIT + 1) < INF,
+                0x008 => x.wrapping_sub(SIGN_BIT | MIN_NORM) < INF - MIN_NORM,
+                0x010 => x.wrapping_sub(SIGN_BIT + 1) < MIN_NORM - 1,
+                0x030 => x.wrapping_sub(SIGN_BIT) < MIN_NORM,
+                _ => return None,
+            })
+        };
+        pos(m).or_else(|| pos(0x3FF ^ m).map(|r| !r))
+    }
+
+    #[test]
+    fn cmp_class_f16_const_fast_paths_match_reference_exhaustively() {
+        let mut fast_masks = 0usize;
+        for m in 0..=0x3FFu32 {
+            if fast_cmp_class_f16_model(0, m).is_none() {
+                continue;
+            }
+            fast_masks += 1;
+            for bits in 0..=0xFFFFu32 {
+                assert_eq!(
+                    fast_cmp_class_f16_model(bits, m),
+                    Some(ref_cmp_class(bits, true, m)),
+                    "f16 mismatch for mask={m:#05x} bits={bits:#06x}"
+                );
+            }
+        }
+        assert!(fast_masks >= 56, "expected >= 56 fast masks, got {fast_masks}");
     }
 }

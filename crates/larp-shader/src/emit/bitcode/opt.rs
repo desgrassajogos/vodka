@@ -95,11 +95,177 @@ pub const DOM_LOADS: u32 = 8192;
 pub const LICM: u32 = 16384;
 /// Native SM 6.2 16-bit float (`half`) lowering where the host supports it.
 pub const NATIVE_F16: u32 = 32768;
+/// Position-free values placed once between their operands and their
+/// readers, in a compute program that repeats them in sibling branches.
+pub const VALUES: u32 = 65536;
+/// Backward intra-block elision of dead-when-false masked selects (Wave32).
+pub const MASKED_SELECT: u32 = 131072;
 /// The passes over the module.
-pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS | LICM;
+pub const MODULE: u32 = DEAD
+    | FOLD
+    | REUSE
+    | FACTS
+    | LOADS
+    | FIXED
+    | INT_RANGE
+    | IDIOMS
+    | GUARDS
+    | WIDE
+    | DOM_LOADS
+    | LICM
+    | VALUES
+    | MASKED_SELECT;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
+
+/// [`VALUES`]: the least share of a program's instructions, in percent,
+/// that placing its values must make one with another for the placement
+/// to be kept.
+pub const VALUES_MIN_SHARE: usize = 20;
+
+/// [`VALUES`]: the least number of a program's instructions that placing
+/// its values must make one with another for the placement to be kept.
+pub const VALUES_MIN_MERGED: usize = 3000;
+
+/// The passes over the module of a program, of those asked for:
+/// [`VALUES`] only in a compute program.
+pub fn module_passes(asked: u32, compute: bool) -> u32 {
+    let passes = asked & MODULE;
+    if compute { passes } else { passes & !VALUES }
+}
+
+const ELIDE_SELECT_WALK_BUDGET_PER_INST: usize = 32;
+const ELIDE_SELECT_MIN_BLOCK_BUDGET: usize = 64;
+const SPAN_LUT_MAX_GAP: u32 = 16;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ElideSelectStats {
+    changed: bool,
+    walk_steps: usize,
+    resolve_steps: usize,
+    budget_exhausted_blocks: usize,
+}
+
+#[derive(Default)]
+struct SpanLut {
+    runs: Vec<(u32, u32, u32)>,
+    lut: Vec<u32>,
+}
+
+impl SpanLut {
+    fn build(&mut self, sorted_insts: &[(u32, u32)]) {
+        self.runs.clear();
+        self.lut.clear();
+        let Some(&(first_id, first_li)) = sorted_insts.first() else {
+            return;
+        };
+        let last_id = sorted_insts[sorted_insts.len() - 1].0;
+        let total_span = (last_id - first_id) as usize + 1;
+        if total_span <= (SPAN_LUT_MAX_GAP as usize).saturating_mul(sorted_insts.len()) {
+            self.lut.resize(total_span, EMPTY_SLOT);
+            for &(id, li) in sorted_insts {
+                self.lut[(id - first_id) as usize] = li;
+            }
+            self.runs.push((first_id, last_id, 0));
+            return;
+        }
+        let mut run_base = first_id;
+        let mut run_end = first_id;
+        let mut run_off = 0u32;
+        self.lut.push(first_li);
+        for &(id, li) in &sorted_insts[1..] {
+            let gap = id - run_end;
+            if gap <= SPAN_LUT_MAX_GAP {
+                if gap > 1 {
+                    self.lut.resize(self.lut.len() + (gap - 1) as usize, EMPTY_SLOT);
+                }
+                self.lut.push(li);
+                run_end = id;
+            } else {
+                self.runs.push((run_base, run_end, run_off));
+                run_base = id;
+                run_end = id;
+                run_off = self.lut.len() as u32;
+                self.lut.push(li);
+            }
+        }
+        self.runs.push((run_base, run_end, run_off));
+    }
+
+    #[inline(always)]
+    fn get(&self, id: u32) -> Option<u32> {
+        let runs = self.runs.as_slice();
+        match runs {
+            [] => None,
+            &[(base, end, off)] => {
+                let delta = id.wrapping_sub(base);
+                if delta <= end - base {
+                    let v = self.lut[(off + delta) as usize];
+                    if v != EMPTY_SLOT {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+            _ if runs.len() <= 4 => {
+                for &(base, end, off) in runs {
+                    if id < base {
+                        return None;
+                    }
+                    if id <= end {
+                        let v = self.lut[(off + (id - base)) as usize];
+                        return (v != EMPTY_SLOT).then_some(v);
+                    }
+                }
+                None
+            }
+            _ => {
+                let idx = runs.partition_point(|&(base, ..)| base <= id);
+                if idx == 0 {
+                    return None;
+                }
+                let (base, end, off) = runs[idx - 1];
+                if id <= end {
+                    let v = self.lut[(off + (id - base)) as usize];
+                    if v != EMPTY_SLOT {
+                        return Some(v);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ElideSelectScratch {
+    reached: Vec<bool>,
+    reach_stack: Vec<usize>,
+    func_pure_kind: Vec<u8>,
+    cand_blocks: Vec<(usize, u32, u32, u32, u32, u32, u32)>,
+    sorted_insts: Vec<(u32, u32)>,
+    span_lut: SpanLut,
+    total_uses: Vec<u32>,
+    all_sels: Vec<(u32, u32, u32)>,
+    blk_cond_ids: Vec<u32>,
+    blk_cond_order: Vec<(u32, u32)>,
+    sel_range: Vec<(u32, u32)>,
+    desc_pairs: Vec<(u32, u8, u32)>,
+    desc_range: Vec<(u32, u32)>,
+    in_valid: Vec<u32>,
+    valid_cs: Vec<u32>,
+    rem_gen: Vec<u32>,
+    rem_val: Vec<u32>,
+    masked_gen: Vec<u32>,
+    replaced_in_blk: Vec<bool>,
+    queue: Vec<u32>,
+    modified_cands: Vec<usize>,
+    repl_pairs: Vec<(u32, V)>,
+    resolved: Vec<Option<V>>,
+    resolve_mark: Vec<u32>,
+    chain: Vec<u32>,
+    resolved_by_local: Vec<Option<V>>,
+}
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
 /// `v_mul_legacy_f32` select folding.
@@ -788,6 +954,12 @@ fn may_end_lane(f: &Func) -> bool {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        self.optimise_placing(passes, VALUES_MIN_MERGED);
+    }
+
+    fn optimise_placing(&mut self, passes: u32, least_merged: usize) {
+        let mut masked_select_clean = false;
+        let mut masked_select_scratch = ElideSelectScratch::default();
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             let mut licm_loops = passes & LICM != 0;
             let mut licm_cheap = FxHashMap::<usize, usize>::default();
@@ -810,7 +982,23 @@ impl Module {
                     } else {
                         None
                     };
+                    if passes & MASKED_SELECT != 0 && !masked_select_clean {
+                        if self.elide_masked_selects_with_scratch(
+                            &mut masked_select_scratch,
+                            reached.as_deref(),
+                        ) {
+                            changed = true;
+                        } else {
+                            masked_select_clean = true;
+                        }
+                    }
                     changed |= self.simplify_cfg(reached);
+                } else if passes & MASKED_SELECT != 0 && !masked_select_clean {
+                    if self.elide_masked_selects_with_scratch(&mut masked_select_scratch, None) {
+                        changed = true;
+                    } else {
+                        masked_select_clean = true;
+                    }
                 }
                 if passes & WIDE != 0 {
                     changed |= self.coalesce_raw_loads();
@@ -836,6 +1024,7 @@ impl Module {
                 if !changed {
                     break;
                 }
+                masked_select_clean = false;
             }
         } else if passes & WIDE != 0 {
             self.coalesce_raw_loads();
@@ -876,6 +1065,10 @@ impl Module {
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             self.narrow_raw_loads();
+        }
+        if passes & VALUES != 0 && self.blocks.len() > 1 {
+            let effects = self.effects();
+            self.place_shared_values(passes, &effects, least_merged);
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -4289,7 +4482,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    pub(super) fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -9039,7 +9232,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(super) fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -9084,6 +9277,1030 @@ impl Module {
         for md in &mut self.mds {
             if let MdDef::Value(_, V::Func(f)) = md {
                 *f = new[*f as usize];
+            }
+        }
+    }
+}
+
+impl Module {
+    fn is_speculatable_pure_call(&self, name: &str, args: &[V]) -> bool {
+        let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) else {
+            return false;
+        };
+        match name {
+            "unary.f32" | "unary.f16" => args.len() == 2 && (6..=29).contains(&code),
+            "unaryBits.i32" => args.len() == 2 && (30..=34).contains(&code),
+            "binary.f32" | "binary.f16" | "binary.i32" => {
+                args.len() == 3 && (35..=40).contains(&code)
+            }
+            "tertiary.f32" | "tertiary.f16" | "tertiary.i32" => {
+                args.len() == 4 && (46..=53).contains(&code)
+            }
+            "legacyF32ToF16" | "legacyF16ToF32" => args.len() == 2 && matches!(code, 130 | 131),
+            _ => false,
+        }
+    }
+
+    fn placeable(&self, effects: &[Effect], i: u32) -> bool {
+        if self.class(effects, i) != Effect::Pure {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Bin(b, ..) => !matches!(b, Bin::UDiv | Bin::SDiv | Bin::URem),
+            Op::Cast(c, _) => !matches!(c, Cast::FpToUi | Cast::FpToSi),
+            Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, args) => {
+                let full = self.funcs[*f as usize].name.as_str();
+                full.strip_prefix("dx.op.")
+                    .is_some_and(|name| self.is_speculatable_pure_call(name, args))
+            }
+            _ => false,
+        }
+    }
+
+    fn reads_own_lane(&self, f: u32, args: &[V]) -> bool {
+        let Some(name) = self.funcs[f as usize].name.strip_prefix("dx.op.") else {
+            return false;
+        };
+        if self.is_speculatable_pure_call(name, args) {
+            return true;
+        }
+        let base = name.split('.').next().unwrap_or(name);
+        matches!(
+            base,
+            "bufferLoad"
+                | "bufferStore"
+                | "rawBufferLoad"
+                | "rawBufferStore"
+                | "textureLoad"
+                | "textureStore"
+                | "textureGather"
+                | "textureGatherCmp"
+                | "sampleLevel"
+                | "sampleGrad"
+                | "sampleCmpLevelZero"
+                | "sampleCmpLevel"
+                | "getDimensions"
+                | "cbufferLoadLegacy"
+                | "createHandle"
+                | "createHandleFromHeap"
+                | "createHandleFromBinding"
+                | "annotateHandle"
+                | "atomicBinOp"
+                | "atomicCompareExchange"
+                | "waveReadLaneFirst"
+                | "waveActiveOp"
+                | "waveActiveBit"
+                | "waveActiveAllEqual"
+                | "waveActiveBallot"
+                | "waveAllTrue"
+                | "waveAnyTrue"
+                | "waveAllOp"
+                | "wavePrefixOp"
+                | "allocateRayQuery"
+                | "barrier"
+        ) || base.starts_with("rayQuery_")
+    }
+
+    fn live_count(&mut self, effects: &[Effect]) -> usize {
+        let saved = (
+            self.insts.clone(),
+            self.blocks.clone(),
+            self.funcs.clone(),
+            self.mds.clone(),
+        );
+        self.drop_dead_insts(effects);
+        let count = self.blocks.iter().map(|b| b.body.len()).sum();
+        (self.insts, self.blocks, self.funcs, self.mds) = saved;
+        count
+    }
+
+    fn place_shared_values(
+        &mut self,
+        passes: u32,
+        effects: &[Effect],
+        least_merged: usize,
+    ) -> bool {
+        if passes & REUSE == 0 {
+            return false;
+        }
+        let before = self.live_count(effects);
+        let saved = (
+            self.insts.clone(),
+            self.blocks.clone(),
+            self.funcs.clone(),
+            self.mds.clone(),
+        );
+        if !self.place_values(passes, effects) {
+            return false;
+        }
+        self.merge(passes & (REUSE | FIXED));
+        let after = self.live_count(effects);
+        let merged = before.saturating_sub(after);
+        if merged < least_merged || merged * 100 < before * VALUES_MIN_SHARE {
+            (self.insts, self.blocks, self.funcs, self.mds) = saved;
+            return false;
+        }
+        self.merge(passes);
+        true
+    }
+
+    fn place_values(&mut self, passes: u32, effects: &[Effect]) -> bool {
+        let n = self.blocks.len();
+        let tree = self.dominator_tree();
+        let mut loops = vec![0u64; n];
+        let mut count = 0u32;
+        for &h in &tree.order {
+            let mut stack: Vec<usize> = tree.preds[h]
+                .iter()
+                .copied()
+                .filter(|&p| tree.common(h, p) == h)
+                .collect();
+            if stack.is_empty() {
+                continue;
+            }
+            if count == u64::BITS {
+                return false;
+            }
+            let bit = 1u64 << count;
+            count += 1;
+            loops[h] |= bit;
+            while let Some(b) = stack.pop() {
+                if loops[b] & bit == 0 {
+                    loops[b] |= bit;
+                    stack.extend(&tree.preds[b]);
+                }
+            }
+        }
+        let mut placeable = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            for &i in &self.blocks[b].body {
+                placeable[i as usize] = self.placeable(effects, i);
+            }
+        }
+        let block_of = |m: &Self| {
+            let mut def_block = vec![usize::MAX; m.insts.len()];
+            for &b in &tree.order {
+                for &i in m.blocks[b].phis.iter().chain(&m.blocks[b].body) {
+                    def_block[i as usize] = b;
+                }
+            }
+            def_block
+        };
+        let mut def_block = block_of(self);
+        let mut changed = false;
+        for &b in &tree.order[1..] {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = Vec::with_capacity(body.len());
+            for i in body {
+                let mut target = None::<usize>;
+                let mut ok = placeable[i as usize];
+                if ok {
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(d) = v {
+                            let db = def_block[d as usize];
+                            if db == usize::MAX {
+                                ok = false;
+                            } else if target.is_none_or(|t| tree.depth[db] > tree.depth[t]) {
+                                target = Some(db);
+                            }
+                        }
+                    });
+                }
+                match target {
+                    Some(to) if ok && to != b && loops[to] & !loops[b] == 0 => {
+                        def_block[i as usize] = to;
+                        self.blocks[to].body.push(i);
+                        changed = true;
+                    }
+                    _ => keep.push(i),
+                }
+            }
+            self.blocks[b].body = keep;
+        }
+        if changed {
+            self.merge(passes & (REUSE | FIXED));
+        }
+        let mut def_block = block_of(self);
+        let mut readers: Vec<Vec<u32>> = vec![Vec::new(); self.insts.len()];
+        let mut ends: Vec<Vec<usize>> = vec![Vec::new(); self.insts.len()];
+        let mut stays = vec![false; self.insts.len()];
+        for &b in &tree.order {
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                    for &(v, from) in incoming {
+                        if let V::Inst(d) = v {
+                            ends[d as usize].push(from);
+                        }
+                    }
+                }
+            }
+            for &i in &self.blocks[b].body {
+                let across = matches!(&self.insts[i as usize].op, Op::Call(f, args)
+                    if !self.reads_own_lane(*f, args));
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(d) = v {
+                        readers[d as usize].push(i);
+                        if across {
+                            stays[d as usize] = true;
+                        }
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(c), ..)) = self.blocks[b].term {
+                ends[c as usize].push(b);
+            }
+        }
+        for &b in tree.order.iter().rev() {
+            let body = std::mem::take(&mut self.blocks[b].body);
+            let mut keep = Vec::with_capacity(body.len());
+            for &i in body.iter().rev() {
+                let mut low = None::<usize>;
+                let mut ok = placeable[i as usize] && !stays[i as usize];
+                if ok {
+                    let read_in = readers[i as usize].iter().map(|&r| def_block[r as usize]);
+                    for u in ends[i as usize].iter().copied().chain(read_in) {
+                        if u == usize::MAX || tree.idom[u] == usize::MAX {
+                            ok = false;
+                            break;
+                        }
+                        low = Some(low.map_or(u, |l| tree.common(l, u)));
+                    }
+                }
+                let Some(low) = low.filter(|_| ok) else {
+                    keep.push(i);
+                    continue;
+                };
+                let (mut best, mut at) = (low, low);
+                while at != b {
+                    let up = tree.idom[at];
+                    if up == at {
+                        best = b;
+                        break;
+                    }
+                    at = up;
+                    if loops[at].count_ones() < loops[best].count_ones() {
+                        best = at;
+                    }
+                }
+                if best == b || loops[best] & !loops[b] != 0 {
+                    keep.push(i);
+                } else {
+                    def_block[i as usize] = best;
+                    self.blocks[best].body.insert(0, i);
+                    changed = true;
+                }
+            }
+            keep.reverse();
+            self.blocks[b].body = keep;
+        }
+        changed
+    }
+
+    fn fill_func_pure_kind(&self, out: &mut Vec<u8>) {
+        out.clear();
+        out.reserve(self.funcs.len());
+        for f in &self.funcs {
+            let kind = match f.name.as_str() {
+                "dx.op.unary.f32" | "dx.op.unary.f16" => 1,
+                "dx.op.unaryBits.i32" => 2,
+                "dx.op.binary.f32" | "dx.op.binary.f16" | "dx.op.binary.i32" => 3,
+                "dx.op.tertiary.f32" | "dx.op.tertiary.f16" | "dx.op.tertiary.i32" => 4,
+                "dx.op.legacyF32ToF16" | "dx.op.legacyF16ToF32" => 5,
+                _ => 0,
+            };
+            out.push(kind);
+        }
+    }
+
+    #[inline]
+    fn is_pure_lane_scalar_op(&self, id: u32, func_pure_kind: &[u8]) -> bool {
+        let inst = &self.insts[id as usize];
+        match &inst.op {
+            Op::Bin(op, _, b) => match op {
+                Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor => true,
+                Bin::UDiv | Bin::SDiv => {
+                    matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Double)
+                }
+                Bin::URem => false,
+                Bin::Shl | Bin::LShr | Bin::AShr => self
+                    .int_bits(inst.ty)
+                    .is_some_and(|w| self.int_k(*b).is_some_and(|(_, k)| k < u64::from(w))),
+            },
+            Op::Cast(
+                Cast::Bitcast
+                | Cast::Trunc
+                | Cast::ZExt
+                | Cast::SExt
+                | Cast::UiToFp
+                | Cast::SiToFp,
+                _,
+            ) => true,
+            Op::Cmp(..) | Op::Select(..) => true,
+            Op::Call(f, args) => {
+                let kind = func_pure_kind[*f as usize];
+                if kind == 0 {
+                    return false;
+                }
+                let Some((_, code)) = args.first().and_then(|&a| self.int_k(a)) else {
+                    return false;
+                };
+                match kind {
+                    1 => args.len() == 2 && (6..=29).contains(&code),
+                    2 => args.len() == 2 && (30..=34).contains(&code),
+                    3 => args.len() == 3 && (35..=40).contains(&code),
+                    4 => args.len() == 4 && (46..=53).contains(&code),
+                    5 => args.len() == 2 && matches!(code, 130 | 131),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn elide_masked_selects_inner(&mut self) -> ElideSelectStats {
+        let mut scratch = ElideSelectScratch::default();
+        self.elide_masked_selects_with_scratch_stats(&mut scratch, None)
+    }
+
+    fn elide_masked_selects_with_scratch(
+        &mut self,
+        scratch: &mut ElideSelectScratch,
+        known_reached: Option<&[bool]>,
+    ) -> bool {
+        self.elide_masked_selects_with_scratch_stats(scratch, known_reached)
+            .changed
+    }
+
+    #[inline(never)]
+    fn elide_masked_selects_with_scratch_stats(
+        &mut self,
+        scratch: &mut ElideSelectScratch,
+        known_reached: Option<&[bool]>,
+    ) -> ElideSelectStats {
+        let mut stats = ElideSelectStats::default();
+        if self.blocks.is_empty() || self.insts.is_empty() {
+            return stats;
+        }
+        let single_block = self.blocks.len() == 1;
+        let reached_slice: &[bool] = if single_block {
+            &[true]
+        } else {
+            match known_reached {
+                Some(r) if r.len() == self.blocks.len() => r,
+                _ => {
+                    self.fill_reached(&mut scratch.reached, &mut scratch.reach_stack);
+                    &scratch.reached
+                }
+            }
+        };
+
+        scratch.cand_blocks.clear();
+        scratch.all_sels.clear();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached_slice[b] || blk.body.len() < 2 {
+                continue;
+            }
+            let sels_start = scratch.all_sels.len();
+            let mut first_sel = u32::MAX;
+            let mut last_sel = 0u32;
+            for (pos, &id) in blk.body.iter().enumerate() {
+                if let Op::Select(V::Inst(c), _, _) = self.insts[id as usize].op {
+                    let p = pos as u32;
+                    if first_sel == u32::MAX {
+                        first_sel = p;
+                    }
+                    last_sel = p;
+                    scratch.all_sels.push((c, p, id));
+                }
+            }
+            if scratch.all_sels.len() - sels_start < 2 {
+                scratch.all_sels.truncate(sels_start);
+                continue;
+            }
+            let blk_sels = &mut scratch.all_sels[sels_start..];
+            blk_sels.sort_unstable_by_key(|&(c, pos, _)| (c, pos));
+            let mut has_trigger = false;
+            for w in blk_sels.windows(2) {
+                if w[0].0 == w[1].0 {
+                    has_trigger = true;
+                    break;
+                }
+            }
+            if !has_trigger {
+                scratch.blk_cond_ids.clear();
+                let mut any_and = false;
+                for &(c, _, _) in blk_sels.iter() {
+                    scratch.blk_cond_ids.push(c);
+                    if matches!(self.insts[c as usize].op, Op::Bin(Bin::And, _, _))
+                        && self.int_bits(self.insts[c as usize].ty) == Some(1)
+                    {
+                        any_and = true;
+                    }
+                }
+                if any_and {
+                    'probe: for &k_id in &scratch.blk_cond_ids {
+                        if !matches!(self.insts[k_id as usize].op, Op::Bin(Bin::And, _, _)) {
+                            continue;
+                        }
+                        let mut anc_q: [(u32, u8); 31] = [(0, 0); 31];
+                        anc_q[0] = (k_id, 0);
+                        let mut q_head = 0usize;
+                        let mut q_len = 1usize;
+                        while q_head < q_len {
+                            let (cur, depth) = anc_q[q_head];
+                            q_head += 1;
+                            if depth >= 4 || self.int_bits(self.insts[cur as usize].ty) != Some(1) {
+                                continue;
+                            }
+                            let Op::Bin(Bin::And, a, b_op) = self.insts[cur as usize].op else {
+                                continue;
+                            };
+                            for op in [a, b_op] {
+                                let V::Inst(parent) = op else { continue };
+                                if scratch.blk_cond_ids.binary_search(&parent).is_ok() {
+                                    has_trigger = true;
+                                    break 'probe;
+                                }
+                                if !anc_q[..q_len].iter().any(|&(id, _)| id == parent)
+                                    && q_len < anc_q.len()
+                                {
+                                    anc_q[q_len] = (parent, depth + 1);
+                                    q_len += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if has_trigger {
+                scratch.cand_blocks.push((
+                    b,
+                    first_sel,
+                    last_sel,
+                    sels_start as u32,
+                    scratch.all_sels.len() as u32,
+                    0,
+                    0,
+                ));
+            } else {
+                scratch.all_sels.truncate(sels_start);
+            }
+        }
+        if scratch.cand_blocks.is_empty() {
+            return stats;
+        }
+
+        if scratch.func_pure_kind.len() != self.funcs.len() {
+            self.fill_func_pure_kind(&mut scratch.func_pure_kind);
+        }
+        scratch.sorted_insts.clear();
+        let mut next_local = 0u32;
+        let mut min_cand_id = u32::MAX;
+        let mut max_cand_id = 0u32;
+        let mut is_sorted = true;
+        let mut prev_id = 0u32;
+        for entry in &mut scratch.cand_blocks {
+            let (b, first_sel, last_sel, _, _, ref mut local_start, ref mut local_end) = *entry;
+            *local_start = next_local;
+            for &id in &self.blocks[b].body[first_sel as usize..=last_sel as usize] {
+                if self.is_pure_lane_scalar_op(id, &scratch.func_pure_kind) {
+                    if next_local > 0 && id < prev_id {
+                        is_sorted = false;
+                    }
+                    prev_id = id;
+                    scratch.sorted_insts.push((id, next_local));
+                    next_local += 1;
+                    min_cand_id = min_cand_id.min(id);
+                    max_cand_id = max_cand_id.max(id);
+                }
+            }
+            *local_end = next_local;
+        }
+        if !is_sorted {
+            scratch.sorted_insts.sort_unstable_by_key(|&(id, _)| id);
+        }
+        scratch.span_lut.build(&scratch.sorted_insts);
+
+        let tracked_len = next_local as usize;
+        scratch.total_uses.clear();
+        scratch.total_uses.resize(tracked_len, 0);
+
+        let single_acyclic_start = if single_block {
+            let blk0 = &self.blocks[0];
+            let self_edge = matches!(
+                blk0.term,
+                Some(Term::Br(0) | Term::CondBr(_, 0, _) | Term::CondBr(_, _, 0))
+            );
+            if !self_edge && blk0.phis.is_empty() {
+                Some(scratch.cand_blocks[0].1 as usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let &[(base, end, off)] = scratch.span_lut.runs.as_slice() {
+            let lut =
+                &scratch.span_lut.lut[off as usize..off as usize + (end - base) as usize + 1];
+            let total_uses = &mut scratch.total_uses;
+            let mut bump = |v: V| {
+                if let V::Inst(id) = v
+                    && let Some(&li) = lut.get(id.wrapping_sub(base) as usize)
+                    && li != EMPTY_SLOT
+                {
+                    total_uses[li as usize] = total_uses[li as usize].saturating_add(1);
+                }
+            };
+            if let Some(start_pos) = single_acyclic_start {
+                let blk = &self.blocks[0];
+                for &id in &blk.body[start_pos..] {
+                    for_each_operand(&self.insts[id as usize].op, &mut bump);
+                }
+                if let Some(Term::CondBr(c, ..)) = blk.term {
+                    bump(c);
+                }
+            } else {
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    if !reached_slice[b] {
+                        continue;
+                    }
+                    for &p in &blk.phis {
+                        for_each_operand(&self.insts[p as usize].op, &mut bump);
+                    }
+                    for &id in &blk.body {
+                        for_each_operand(&self.insts[id as usize].op, &mut bump);
+                    }
+                    if let Some(Term::CondBr(c, ..)) = blk.term {
+                        bump(c);
+                    }
+                }
+            }
+        } else {
+            let span_lut = &scratch.span_lut;
+            let total_uses = &mut scratch.total_uses;
+            let mut bump = |v: V| {
+                if let V::Inst(id) = v
+                    && id >= min_cand_id
+                    && id <= max_cand_id
+                    && let Some(li) = span_lut.get(id)
+                {
+                    total_uses[li as usize] = total_uses[li as usize].saturating_add(1);
+                }
+            };
+            if let Some(start_pos) = single_acyclic_start {
+                let blk = &self.blocks[0];
+                for &id in &blk.body[start_pos..] {
+                    for_each_operand(&self.insts[id as usize].op, &mut bump);
+                }
+                if let Some(Term::CondBr(c, ..)) = blk.term {
+                    bump(c);
+                }
+            } else {
+                for (b, blk) in self.blocks.iter().enumerate() {
+                    if !reached_slice[b] {
+                        continue;
+                    }
+                    for &p in &blk.phis {
+                        for_each_operand(&self.insts[p as usize].op, &mut bump);
+                    }
+                    for &id in &blk.body {
+                        for_each_operand(&self.insts[id as usize].op, &mut bump);
+                    }
+                    if let Some(Term::CondBr(c, ..)) = blk.term {
+                        bump(c);
+                    }
+                }
+            }
+        }
+
+        scratch.repl_pairs.clear();
+        scratch.modified_cands.clear();
+        let mut min_repl_id = u32::MAX;
+        let mut max_repl_id = 0u32;
+
+        for cand_i in 0..scratch.cand_blocks.len() {
+            let (blk_id, _first_sel, _last_sel, sels_start, sels_end, local_start, local_end) =
+                scratch.cand_blocks[cand_i];
+            let blk_pure = (local_end - local_start) as usize;
+            let blk = &self.blocks[blk_id];
+
+            scratch.blk_cond_ids.clear();
+            scratch.blk_cond_order.clear();
+            scratch.sel_range.clear();
+
+            let mut sel_pos = sels_start as usize;
+            let sel_limit = sels_end as usize;
+            while sel_pos < sel_limit {
+                let (c, first_pos, _) = scratch.all_sels[sel_pos];
+                let start = sel_pos;
+                sel_pos += 1;
+                while sel_pos < sel_limit && scratch.all_sels[sel_pos].0 == c {
+                    sel_pos += 1;
+                }
+                let ci = scratch.blk_cond_ids.len() as u32;
+                scratch.blk_cond_ids.push(c);
+                scratch.blk_cond_order.push((first_pos, ci));
+                scratch.sel_range.push((start as u32, sel_pos as u32));
+            }
+            scratch.blk_cond_order.sort_unstable_by_key(|&(pos, _)| pos);
+
+            let cond_len = scratch.blk_cond_ids.len();
+            scratch.desc_pairs.clear();
+            scratch.desc_range.clear();
+            scratch.desc_range.resize(cond_len, (0, 0));
+
+            let mut budget = blk
+                .body
+                .len()
+                .saturating_mul(ELIDE_SELECT_WALK_BUDGET_PER_INST)
+                .max(ELIDE_SELECT_MIN_BLOCK_BUDGET);
+            let mut consume = || -> bool {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                stats.walk_steps += 1;
+                true
+            };
+
+            let mut block_exhausted = false;
+            for k_ci in 0..cond_len {
+                let k_id = scratch.blk_cond_ids[k_ci];
+                let mut anc_q: [(u32, u8); 31] = [(0, 0); 31];
+                anc_q[0] = (k_id, 0);
+                let mut q_head = 0usize;
+                let mut q_len = 1usize;
+                while q_head < q_len {
+                    let (cur, depth) = anc_q[q_head];
+                    q_head += 1;
+                    if depth >= 4 {
+                        continue;
+                    }
+                    if self.int_bits(self.insts[cur as usize].ty) != Some(1) {
+                        continue;
+                    }
+                    let Op::Bin(Bin::And, a, b_op) = self.insts[cur as usize].op else {
+                        continue;
+                    };
+                    for op in [a, b_op] {
+                        let V::Inst(parent) = op else {
+                            continue;
+                        };
+                        if !consume() {
+                            block_exhausted = true;
+                            break;
+                        }
+                        if anc_q[..q_len].iter().any(|&(id, _)| id == parent) {
+                            continue;
+                        }
+                        let next_depth = depth + 1;
+                        if q_len < anc_q.len() {
+                            anc_q[q_len] = (parent, next_depth);
+                            q_len += 1;
+                        }
+                        if let Ok(anc) = scratch.blk_cond_ids.binary_search(&parent) {
+                            scratch.desc_pairs.push((anc as u32, next_depth, k_ci as u32));
+                        }
+                    }
+                    if block_exhausted {
+                        break;
+                    }
+                }
+                if block_exhausted {
+                    break;
+                }
+            }
+            if block_exhausted {
+                stats.budget_exhausted_blocks += 1;
+                continue;
+            }
+            scratch.desc_pairs.sort_unstable();
+            let mut dp = 0usize;
+            while dp < scratch.desc_pairs.len() {
+                let anc = scratch.desc_pairs[dp].0 as usize;
+                let start = dp;
+                dp += 1;
+                while dp < scratch.desc_pairs.len() && scratch.desc_pairs[dp].0 as usize == anc {
+                    dp += 1;
+                }
+                let end = start + (dp - start).min(63);
+                scratch.desc_range[anc] = (start as u32, end as u32);
+            }
+
+            scratch.in_valid.clear();
+            scratch.in_valid.resize(cond_len, 0);
+            scratch.rem_gen.clear();
+            scratch.rem_gen.resize(blk_pure, 0);
+            scratch.rem_val.clear();
+            scratch.rem_val.resize(blk_pure, 0);
+            scratch.masked_gen.clear();
+            scratch.masked_gen.resize(blk_pure, 0);
+            scratch.replaced_in_blk.clear();
+            scratch.replaced_in_blk.resize(blk_pure, false);
+            let mut stamp = 0u32;
+
+            let mut blk_modified = false;
+            for order_i in 0..scratch.blk_cond_order.len() {
+                let ci = scratch.blk_cond_order[order_i].1 as usize;
+                let (sel_start, sel_end) = scratch.sel_range[ci];
+                let (desc_start, desc_end) = scratch.desc_range[ci];
+                if sel_end - sel_start < 2 && desc_start == desc_end {
+                    continue;
+                }
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    scratch.in_valid.fill(0);
+                    scratch.rem_gen.fill(0);
+                    scratch.masked_gen.fill(0);
+                    stamp = 1;
+                }
+                scratch.valid_cs.clear();
+                scratch.in_valid[ci] = stamp;
+                scratch.valid_cs.push(ci as u32);
+
+                let mut exhausted = false;
+                for di in desc_start..desc_end {
+                    if !consume() {
+                        exhausted = true;
+                        break;
+                    }
+                    let k_ci = scratch.desc_pairs[di as usize].2;
+                    if scratch.in_valid[k_ci as usize] != stamp {
+                        scratch.in_valid[k_ci as usize] = stamp;
+                        scratch.valid_cs.push(k_ci);
+                    }
+                }
+                if exhausted {
+                    stats.budget_exhausted_blocks += 1;
+                    break;
+                }
+
+                scratch.queue.clear();
+                let first_sid = scratch.all_sels[sel_start as usize].2;
+                let min_local = scratch
+                    .span_lut
+                    .get(first_sid)
+                    .expect("select in candidate span");
+
+                let dec_use = |op_id: u32,
+                               span_lut: &SpanLut,
+                               total_uses: &[u32],
+                               local_start: u32,
+                               local_end: u32,
+                               min_local: u32,
+                               rem_gen: &mut [u32],
+                               rem_val: &mut [u32],
+                               masked_gen: &mut [u32],
+                               queue: &mut Vec<u32>,
+                               stamp: u32| {
+                    if op_id < min_cand_id || op_id > max_cand_id {
+                        return;
+                    }
+                    let Some(li) = span_lut.get(op_id) else {
+                        return;
+                    };
+                    if li < min_local || li >= local_end {
+                        return;
+                    }
+                    let total = total_uses[li as usize];
+                    if total == 0 || total == u32::MAX {
+                        return;
+                    }
+                    let bi = (li - local_start) as usize;
+                    if rem_gen[bi] != stamp {
+                        rem_gen[bi] = stamp;
+                        rem_val[bi] = total;
+                    }
+                    if rem_val[bi] > 0 {
+                        rem_val[bi] -= 1;
+                        if rem_val[bi] == 0 && masked_gen[bi] != stamp {
+                            masked_gen[bi] = stamp;
+                            if li > min_local {
+                                queue.push(op_id);
+                            }
+                        }
+                    }
+                };
+
+                'seed: for &uci in &scratch.valid_cs {
+                    let (u_start, u_end) = scratch.sel_range[uci as usize];
+                    for sel_i in u_start..u_end {
+                        if !consume() {
+                            exhausted = true;
+                            break 'seed;
+                        }
+                        let sid = scratch.all_sels[sel_i as usize].2;
+                        if let Op::Select(_, V::Inst(t_id), _) = self.insts[sid as usize].op {
+                            dec_use(
+                                t_id,
+                                &scratch.span_lut,
+                                &scratch.total_uses,
+                                local_start,
+                                local_end,
+                                min_local,
+                                &mut scratch.rem_gen,
+                                &mut scratch.rem_val,
+                                &mut scratch.masked_gen,
+                                &mut scratch.queue,
+                                stamp,
+                            );
+                        }
+                    }
+                }
+                if exhausted {
+                    stats.budget_exhausted_blocks += 1;
+                    break;
+                }
+
+                while let Some(u) = scratch.queue.pop() {
+                    if !consume() {
+                        exhausted = true;
+                        break;
+                    }
+                    match &self.insts[u as usize].op {
+                        Op::Select(uc, _, uf)
+                            if matches!(
+                                *uc,
+                                V::Inst(k)
+                                    if scratch
+                                        .blk_cond_ids
+                                        .binary_search(&k)
+                                        .is_ok_and(|ki| scratch.in_valid[ki] == stamp)
+                            ) =>
+                        {
+                            if let V::Inst(k) = *uc {
+                                dec_use(
+                                    k,
+                                    &scratch.span_lut,
+                                    &scratch.total_uses,
+                                    local_start,
+                                    local_end,
+                                    min_local,
+                                    &mut scratch.rem_gen,
+                                    &mut scratch.rem_val,
+                                    &mut scratch.masked_gen,
+                                    &mut scratch.queue,
+                                    stamp,
+                                );
+                            }
+                            if let V::Inst(fi) = *uf {
+                                dec_use(
+                                    fi,
+                                    &scratch.span_lut,
+                                    &scratch.total_uses,
+                                    local_start,
+                                    local_end,
+                                    min_local,
+                                    &mut scratch.rem_gen,
+                                    &mut scratch.rem_val,
+                                    &mut scratch.masked_gen,
+                                    &mut scratch.queue,
+                                    stamp,
+                                );
+                            }
+                        }
+                        op => {
+                            for_each_operand(op, |v| {
+                                if let V::Inst(op_id) = v {
+                                    dec_use(
+                                        op_id,
+                                        &scratch.span_lut,
+                                        &scratch.total_uses,
+                                        local_start,
+                                        local_end,
+                                        min_local,
+                                        &mut scratch.rem_gen,
+                                        &mut scratch.rem_val,
+                                        &mut scratch.masked_gen,
+                                        &mut scratch.queue,
+                                        stamp,
+                                    );
+                                }
+                            });
+                        }
+                    }
+                }
+                if exhausted {
+                    stats.budget_exhausted_blocks += 1;
+                    break;
+                }
+
+                for sel_i in sel_start..sel_end {
+                    let sid = scratch.all_sels[sel_i as usize].2;
+                    let bi = (scratch
+                        .span_lut
+                        .get(sid)
+                        .expect("select in candidate span")
+                        - local_start) as usize;
+                    if scratch.masked_gen[bi] == stamp
+                        && !scratch.replaced_in_blk[bi]
+                        && let Op::Select(_, t, _) = self.insts[sid as usize].op
+                    {
+                        scratch.replaced_in_blk[bi] = true;
+                        scratch.repl_pairs.push((sid, t));
+                        min_repl_id = min_repl_id.min(sid);
+                        max_repl_id = max_repl_id.max(sid);
+                        blk_modified = true;
+                    }
+                }
+            }
+            if blk_modified {
+                scratch.modified_cands.push(cand_i);
+            }
+        }
+
+        let r_len = scratch.repl_pairs.len();
+        if r_len == 0 {
+            return stats;
+        }
+        scratch.repl_pairs.sort_unstable_by_key(|&(sid, _)| sid);
+        scratch.resolved.clear();
+        scratch.resolved.resize(r_len, None);
+        scratch.resolve_mark.clear();
+        scratch.resolve_mark.resize(r_len, 0);
+        let mut resolve_stamp = 0u32;
+        for start_idx in 0..r_len {
+            if scratch.resolved[start_idx].is_some() {
+                continue;
+            }
+            resolve_stamp = resolve_stamp.wrapping_add(1);
+            if resolve_stamp == 0 {
+                scratch.resolve_mark.fill(0);
+                resolve_stamp = 1;
+            }
+            scratch.chain.clear();
+            let mut cur_idx = start_idx;
+            let target = loop {
+                if let Some(done) = scratch.resolved[cur_idx] {
+                    break done;
+                }
+                if scratch.resolve_mark[cur_idx] == resolve_stamp {
+                    break V::Inst(scratch.repl_pairs[cur_idx].0);
+                }
+                scratch.resolve_mark[cur_idx] = resolve_stamp;
+                scratch.chain.push(cur_idx as u32);
+                stats.resolve_steps += 1;
+                match scratch.repl_pairs[cur_idx].1 {
+                    V::Inst(nid) if nid >= min_repl_id && nid <= max_repl_id => {
+                        if let Ok(next_idx) =
+                            scratch.repl_pairs.binary_search_by_key(&nid, |&(sid, _)| sid)
+                        {
+                            cur_idx = next_idx;
+                        } else {
+                            break V::Inst(nid);
+                        }
+                    }
+                    other => break other,
+                }
+            };
+            for &idx in &scratch.chain {
+                scratch.resolved[idx as usize] = Some(target);
+            }
+        }
+
+        scratch.resolved_by_local.clear();
+        scratch.resolved_by_local.resize(tracked_len, None);
+        for (idx, &(sid, _)) in scratch.repl_pairs.iter().enumerate() {
+            if let Some(li) = scratch.span_lut.get(sid) {
+                scratch.resolved_by_local[li as usize] = scratch.resolved[idx];
+            }
+        }
+        let span_lut = &scratch.span_lut;
+        let resolved_by_local = &scratch.resolved_by_local;
+        let resolve = |v: V| match v {
+            V::Inst(id) if id >= min_repl_id && id <= max_repl_id => span_lut
+                .get(id)
+                .and_then(|li| resolved_by_local[li as usize])
+                .unwrap_or(v),
+            _ => v,
+        };
+        for &cand_i in &scratch.modified_cands {
+            let (blk_id, first_sel, last_sel, ..) = scratch.cand_blocks[cand_i];
+            for &id in &self.blocks[blk_id].body[first_sel as usize..=last_sel as usize] {
+                map_operands(&mut self.insts[id as usize].op, resolve);
+            }
+        }
+        stats.changed = true;
+        stats
+    }
+
+    fn fill_reached(&self, seen: &mut Vec<bool>, stack: &mut Vec<usize>) {
+        seen.clear();
+        seen.resize(self.blocks.len(), false);
+        if self.blocks.is_empty() {
+            return;
+        }
+        stack.clear();
+        stack.push(0);
+        seen[0] = true;
+        while let Some(b) = stack.pop() {
+            for &s in successors(self.blocks[b].term).iter() {
+                if !seen[s] {
+                    seen[s] = true;
+                    stack.push(s);
+                }
             }
         }
     }
@@ -14696,6 +15913,102 @@ mod pr2750_and_6284_tests {
         for v in [div_by_d, div_by_0, rem_by_d, sdiv_by_m1, read, lane] {
             assert!(in_b(&s.m, head, v), "{v:?} stays in the loop");
         }
+        s.m.write();
+    }
+}
+
+#[cfg(test)]
+mod wave32_opt_tests {
+    use super::*;
+    use super::super::super::shader::Shader;
+
+    #[test]
+    fn elide_masked_selects_eliminates_chained_dead_when_false_selects() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let i32t = s.t.i32;
+        let void = s.t.void;
+        let uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let two = s.m.i32(2);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let x = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let cond = s.m.cmp(b, pred::IULT, x, two);
+        let a_true = s.m.bin(b, Bin::Add, x, one);
+        let a_false = s.m.bin(b, Bin::Sub, x, one);
+        let sel_a = s.m.select(b, cond, a_true, a_false);
+        let b_true = s.m.bin(b, Bin::Add, sel_a, two);
+        let sel_b = s.m.select(b, cond, b_true, zero);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, zero, undef, sel_b, undef, undef, undef, mask, align],
+        );
+        s.m.terminate(b, Term::Ret);
+        let stats = s.m.elide_masked_selects_inner();
+        assert!(stats.changed, "chained masked select should be elided");
+        s.m.drop_dead();
+        let select_count = s.m.blocks[b]
+            .body
+            .iter()
+            .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(..)))
+            .count();
+        assert_eq!(select_count, 1, "inner dead-when-false select must be eliminated");
+        s.m.write();
+    }
+
+    #[test]
+    fn place_shared_values_hoists_identical_sibling_branch_arithmetic() {
+        let mut s = Shader::new(false);
+        let entry = s.entry;
+        let then_b = s.m.new_block();
+        let else_b = s.m.new_block();
+        let end_b = s.m.new_block();
+        let i32t = s.t.i32;
+        let void = s.t.void;
+        let uav = s.root_uav_handle(0);
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let seven = s.m.i32(7);
+        let undef = s.m.undef(i32t);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let x = s.op(entry, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let low = s.m.bin(entry, Bin::And, x, one);
+        let c = s.m.cmp(entry, pred::NE, low, zero);
+        s.m.terminate(entry, Term::CondBr(c, then_b, else_b));
+
+        let t1 = s.m.bin(then_b, Bin::Mul, x, seven);
+        let t2 = s.m.bin(then_b, Bin::Add, t1, one);
+        s.m.terminate(then_b, Term::Br(end_b));
+
+        let e1 = s.m.bin(else_b, Bin::Mul, x, seven);
+        let e2 = s.m.bin(else_b, Bin::Add, e1, one);
+        s.m.terminate(else_b, Term::Br(end_b));
+
+        let phi = s.m.phi(end_b, i32t);
+        s.m.set_phi(phi, vec![(t2, then_b), (e2, else_b)]);
+        s.op(
+            end_b,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[uav, zero, undef, phi, undef, undef, undef, mask, align],
+        );
+        s.m.terminate(end_b, Term::Ret);
+
+        s.m.optimise_placing(MODULE, 1);
+        assert!(
+            s.m.blocks[then_b].body.is_empty() && s.m.blocks[else_b].body.is_empty(),
+            "shared sibling arithmetic should be merged above branches"
+        );
         s.m.write();
     }
 }

@@ -5,11 +5,27 @@
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
+/// Keep MASKED_SELECT off on Wave64 hosts even when translation retries
+/// an unsupported program with Wave32 lowering.
+pub(super) fn effective_module_passes(passes: u32) -> u32 {
+    use super::{bitcode::opt::MASKED_SELECT, lower};
+
+    if passes & MASKED_SELECT != 0 && (!lower::host_uses_wave32() || lower::retrying_as_wave32()) {
+        passes & !MASKED_SELECT
+    } else {
+        passes
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// For tests: override `super::shader_opt()` pass mask deterministically.
+    pub(crate) static TEST_OPT_MASK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// How many mesh shaders [`Shader::try_fold_mesh_wave32`] folded on this thread, for tests.
+    pub(crate) static MESH_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -867,6 +883,40 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    /// On waves of 32 (NVIDIA, Intel): a mesh shader of 64, 96 or 128 lanes
+    /// whose lanes never meet (no LDS, barriers, quad or wave exchanges but
+    /// `waveReadLaneFirst`, no memory writes) runs as one wave of 32 that
+    /// takes the lanes 32 at a time ([`super::bitcode::Module::fold_mesh_wave32`]).
+    pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
+        if !super::host_uses_wave32() {
+            return false;
+        }
+        let Some(mesh) = self.mesh else {
+            return false;
+        };
+        if mesh.topology != 2 || self.lds_dwords != 0 || self.lds.is_some() {
+            return false;
+        }
+        if self.wave_size.is_some_and(|w| w != 32) {
+            return false;
+        }
+        let Some([threads, 1, 1]) = self.threads else {
+            return false;
+        };
+        if threads <= 32 || threads % 32 != 0 || threads > 128 {
+            return false;
+        }
+        let passes = threads / 32;
+        if self.m.fold_mesh_wave32(passes, self.t.i32) {
+            self.threads = Some([32, 1, 1]);
+            #[cfg(test)]
+            MESH_FOLDS.set(MESH_FOLDS.get() + 1);
+            true
+        } else {
+            false
+        }
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -885,7 +935,12 @@ impl Shader {
             .collect();
         self.m.set_strict_outputs(strict_outputs);
         self.m.set_allow_fmad_contract(fast_fp);
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        #[cfg(test)]
+        let base_passes = TEST_OPT_MASK.get().unwrap_or_else(super::shader_opt);
+        #[cfg(not(test))]
+        let base_passes = super::shader_opt();
+        let compute = self.threads.is_some() && self.mesh.is_none();
+        let passes = effective_module_passes(super::bitcode::opt::module_passes(base_passes, compute));
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -914,6 +969,9 @@ impl Shader {
         } else {
             self.flags &= !(flags::MIN_PRECISION | flags::NATIVE_16BIT);
         }
+        // After the clean-up passes and before the metadata and PSV0, which
+        // name the group size the fold may change.
+        self.try_fold_mesh_wave32();
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -1483,5 +1541,164 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+}
+
+#[cfg(test)]
+mod mesh_fold_tests {
+    use super::*;
+    use super::super::bitcode::Term;
+
+    use super::super::lower::TEST_HOST_WAVE32;
+    struct ResetWave(Option<bool>);
+    impl Drop for ResetWave {
+        fn drop(&mut self) {
+            TEST_HOST_WAVE32.set(self.0);
+        }
+    }
+
+    fn build_mesh(
+        component_id: bool,
+        out_rows: u32,
+        with_lds: bool,
+        with_barrier: bool,
+        with_quad: bool,
+        with_uav_store: bool,
+    ) -> Shader {
+        let mut s = Shader::new(false);
+        s.threads = Some([128, 1, 1]);
+        s.mesh = Some(Mesh {
+            max_vertices: 128,
+            max_primitives: 128,
+            topology: 2,
+        });
+        for row in 0..out_rows {
+            s.outputs.push(SigElement {
+                name: if row == 0 { "SV_Position".into() } else { "TEXCOORD".into() },
+                index: if row == 0 { 0 } else { row - 1 },
+                kind: if row == 0 { 3 } else { 0 },
+                comp: 9,
+                interp: 0,
+                row: Some(row),
+                col: 0,
+                cols: 4,
+                usage: 0xF,
+                half: false,
+            });
+        }
+        if with_lds {
+            s.lds_dwords = 16;
+            let _ = s.lds();
+        }
+        let b = s.entry;
+        let void = s.t.void;
+        let i32t = s.t.i32;
+        let c128 = s.m.i32(128);
+        s.op(b, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[c128, c128]);
+        let tid = if component_id {
+            let x = s.m.i32(0);
+            s.op(b, "threadIdInGroup.i32", Attr::ReadNone, i32t, 95, &[x])
+        } else {
+            s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
+        };
+        if with_barrier {
+            let m9 = s.m.i32(9);
+            s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m9]);
+        }
+        if with_quad {
+            let lane0 = s.m.i32(0);
+            let _ = s.op(b, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[tid, lane0]);
+        }
+        if with_uav_store {
+            let uav = s.root_uav_handle(0);
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, tid, undef, undef, undef, mask, align]);
+        }
+        let z = s.m.i32(0);
+        let zero_f = s.m.f32(0);
+        for col in 0..4u8 {
+            let col = s.m.i8(col);
+            let args = [z, z, col, zero_f, tid];
+            s.op(b, "storeVertexOutput.f32", Attr::NoUnwind, void, 171, &args);
+        }
+        s.op(b, "emitIndices", Attr::NoUnwind, void, 169, &[tid, z, z, z]);
+        s.m.terminate(b, Term::Ret);
+        s
+    }
+
+    #[test]
+    fn finish_folds_opcode_95_without_an_unused_declaration() {
+        use super::super::validator::Validator;
+        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+        let mut validator = Validator::load(Validator::default_path().as_deref()).ok();
+        for rows in [1, 9, 16] {
+            let before = MESH_FOLDS.get();
+            let mut dxil = build_mesh(true, rows, false, false, false, false).finish();
+            assert_eq!(MESH_FOLDS.get(), before + 1);
+            if let Some(v) = &mut validator {
+                v.validate(&mut dxil).expect("folded opcode 95 must validate");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mesh_whose_lanes_never_meet_folds_to_one_wave_of_32() {
+        let _guard = ResetWave(TEST_HOST_WAVE32.replace(Some(true)));
+        let make_mesh = |rows, lds, barrier, quad, store| {
+            build_mesh(false, rows, lds, barrier, quad, store)
+        };
+        let rows_written = |s: &Shader| {
+            let mut vertices = Vec::new();
+            let mut primitives = Vec::new();
+            for lane in 0..32 {
+                for (code, row) in s.m.mesh_rows_of_lane(lane) {
+                    if code == 171 {
+                        vertices.push(row);
+                    } else {
+                        primitives.push(row);
+                    }
+                }
+            }
+            vertices.sort_unstable();
+            vertices.dedup();
+            primitives.sort_unstable();
+            (vertices, primitives)
+        };
+
+        TEST_HOST_WAVE32.set(Some(false));
+        let mut s_wave64 = make_mesh(1, false, false, false, false);
+        assert!(!s_wave64.try_fold_mesh_wave32());
+        assert_eq!(s_wave64.threads, Some([128, 1, 1]));
+        TEST_HOST_WAVE32.set(Some(true));
+
+        for rows in [1, 9, 16] {
+            let mut s = make_mesh(rows, false, false, false, false);
+            assert!(s.try_fold_mesh_wave32(), "{rows} rows");
+            assert_eq!(s.threads, Some([32, 1, 1]));
+            let (counts_b0, counts_all, flat_calls, reached) = s.m.mesh_fold_summary();
+            assert_eq!((counts_b0, counts_all), (1, 1));
+            assert_eq!(flat_calls, 1);
+            assert!(reached >= 4);
+            let (vertices, primitives) = rows_written(&s);
+            let all: Vec<i64> = (0..128).collect();
+            assert_eq!(vertices, all);
+            assert_eq!(primitives, all);
+        }
+
+        let mut bad_wave64 = make_mesh(1, false, false, false, false);
+        bad_wave64.wave_size = Some(64);
+        for (label, mut bad) in [
+            ("lds", make_mesh(1, true, false, false, false)),
+            ("barrier", make_mesh(1, false, true, false, false)),
+            ("quad", make_mesh(1, false, false, true, false)),
+            ("uav_store", make_mesh(1, false, false, false, true)),
+            ("wave_size_64", bad_wave64),
+        ] {
+            assert!(!bad.try_fold_mesh_wave32(), "{label} mesh must NEVER fold");
+            assert_eq!(bad.threads, Some([128, 1, 1]));
+        }
     }
 }
