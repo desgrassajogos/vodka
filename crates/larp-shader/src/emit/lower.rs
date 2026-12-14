@@ -1444,6 +1444,8 @@ struct Lower<'a> {
     gone_own: Option<V>,
     /// Per IR block: every lane runs it ([`all_lane_blocks`]); with `left` only.
     every: Option<Vec<bool>>,
+    /// A folded program ([`with_folded`]): per IR block whether every lane runs it.
+    every_lane: Option<Vec<bool>>,
     /// Each [`Atom::QuadLive`] as its kill's branch takes it ([`Self::quad_live`]), and
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
@@ -3318,6 +3320,20 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+thread_local! {
+    /// See [`with_folded`].
+    static FOLDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` lowering a console wave64 program folded into a wave32 one (`crate::fold`,
+/// ported from Darner): a mask that holds lanes outside EXEC where it is written, written in
+/// a block every lane runs, is read as the ballot of the lanes there (the console's number:
+/// the fold keeps the console wave's EXEC in a register pair, and one host wave is one
+/// console wave).
+pub(super) fn with_folded<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&FOLDED, true, f)
+}
+
 /// The host GPU's `WaveLaneCountMax` (`0` when unknown).
 pub fn host_max_wave() -> u32 {
     #[cfg(test)]
@@ -4237,6 +4253,7 @@ impl<'a> Lower<'a> {
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
+            every_lane: if FOLDED.get() { all_lane_blocks(x.st) } else { None },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
             quad_whole: None,
@@ -6079,7 +6096,8 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
+        let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b))
+            || self.every_lane.as_ref().is_some_and(|all| made.is_none_or(|b| all.get(b).copied().unwrap_or(false)));
         if !self.x.st.active.contains(&lo) && !whole {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
