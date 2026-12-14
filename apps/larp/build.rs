@@ -212,7 +212,7 @@ fn replacements() {
         else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
             continue;
         }
         let raster_wave = kind == "hlsl" && name == "b8f3f7979d6bbc50.compute.wave";

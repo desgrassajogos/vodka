@@ -114,20 +114,23 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
-/// What a placement gave: the heap, the offset and the place to keep with
-/// the copy (`None`: commit it on its own), and the heap placed in before,
-/// if it was let go, to drop once the lock is let go: it may be the last
-/// reference to the heap, and its release waits in the driver.
+/// Adapted from VODKA #1644 (larpcity/larp #6276, VictoryX-dev/Revive #110).
+/// The old heap may call into the driver on final release, even if growth failed.
 struct Placing<H> {
     placed: Option<(H, u64, Placed)>,
     gone: Option<H>,
 }
 
 impl<H: Clone> Slabs<H> {
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_with_gone(size, make).placed
+    }
+
     /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; no
-    /// placement for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    /// `size` bytes, made by `make` if the last does not hold it; `None`
+    /// for a copy to commit on its own.
+    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
@@ -146,14 +149,14 @@ impl<H: Clone> Slabs<H> {
             out.placed = Some((n.heap.clone(), at, placed));
             return out;
         }
-        // The last heap is let go here: the copies in it hold it. Its book
-        // goes now (an atomic); the heap after the lock.
+        // Release the book before checking the budget. The last placed
+        // copy, if any, still keeps its share of the accounting alive.
         out.gone = self.now.take().map(|n| n.heap);
         if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
             return out;
         }
-        let Some(heap) = make() else { return out };
         let Some((at, end)) = fit(0, bytes) else { return out };
+        let Some(heap) = make() else { return out };
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
         counts.live.fetch_add(bytes, Relaxed);
@@ -201,9 +204,9 @@ fn place_owned<H: Clone>(
     if !enabled {
         return None;
     }
-    let p = slabs.lock().unwrap_or_else(|e| e.into_inner()).place(size, make);
-    drop(p.gone);
-    p.placed
+    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, make);
+    drop(out.gone);
+    out.placed
 }
 
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
@@ -215,9 +218,7 @@ pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::
         return None;
     }
     let (heap, offset, placed) = if shared {
-        let p = SHARED.lock().unwrap_or_else(|e| e.into_inner()).place(size, || make(true));
-        drop(p.gone);
-        p.placed?
+        place_owned(&SHARED, size, true, || make(true))?
     } else {
         place(size)?
     };
@@ -295,6 +296,51 @@ mod tests {
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
+    }
+
+    #[test]
+    fn replaced_heap_releases_after_unlock_even_when_growth_fails() {
+        use std::sync::Weak;
+
+        struct Probe(Weak<Mutex<Slabs<Arc<Probe>>>>, Arc<AtomicU64>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                if let Some(slabs) = self.0.upgrade() {
+                    assert!(slabs.try_lock().is_ok(), "heap released under the placement lock");
+                    self.1.fetch_add(1, Relaxed);
+                }
+            }
+        }
+
+        for grow in [true, false] {
+            let c = counts();
+            let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None }));
+            let released = Arc::new(AtomicU64::new(0));
+            let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
+            drop(place_owned(&slabs, ALIGN, true, || Some(make())).unwrap());
+            slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+            let next = place_owned(&slabs, ALIGN, true, || grow.then(make));
+            assert_eq!(released.load(Relaxed), 1);
+            assert_eq!(next.is_some(), grow);
+            assert_eq!(slabs.lock().unwrap().now.is_some(), grow);
+            assert_eq!(c.kept.load(Relaxed), if grow { HEAP } else { 0 });
+            assert_eq!(c.live.load(Relaxed), if grow { ALIGN } else { 0 });
+        }
+    }
+
+    #[test]
+    fn failed_growth_preserves_outstanding_placements_and_allows_retry() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs { counts: c, now: None });
+        let old = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
+        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
+        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
+        assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
+        let new = place_owned(&slabs, ALIGN, true, || Some(2)).unwrap();
+        assert_eq!((new.0, new.1), (2, 0));
+        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
+        drop(old);
+        assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
     }
 
     #[test]
