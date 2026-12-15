@@ -45,17 +45,12 @@ pub(crate) fn active() -> bool {
     enabled() && crate::host::host().is_some_and(|h| h.vrs_caps().tier2())
 }
 
-/// Default ON; `0`, `off`, `false`, or `no` (trimmed, any case) disables.
+/// `1`, `on` or `true` (trimmed, any case); anything else, or unset, is off.
 fn opted_in(value: Option<&std::ffi::OsStr>) -> bool {
-    !value
+    value
         .and_then(|v| v.to_str())
         .map(str::trim)
-        .is_some_and(|v| {
-            v == "0"
-                || v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("false")
-                || v.eq_ignore_ascii_case("no")
-        })
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
 }
 
 /// Valid `D3D12_SHADING_RATE` bit patterns: `(log2(x) << 2) | log2(y)`.
@@ -1335,13 +1330,13 @@ mod tests {
     #[test]
     fn opt_in_values() {
         use std::ffi::OsStr;
-        for on in ["1", "on", "ON", "true", " 1 ", ""] {
+        for on in ["1", "on", "ON", "true", " 1 "] {
             assert!(opted_in(Some(OsStr::new(on))), "{on:?}");
         }
-        for off in ["0", "off", "OFF", "false", "no", " 0 "] {
+        for off in ["0", "off", "", "yes", "2"] {
             assert!(!opted_in(Some(OsStr::new(off))), "{off:?}");
         }
-        assert!(opted_in(None));
+        assert!(!opted_in(None));
     }
 
     #[test]
