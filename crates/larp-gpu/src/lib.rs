@@ -133,6 +133,7 @@ mod pickwatch;
 mod texlevels;
 mod texture;
 mod titleviews;
+mod vrs;
 mod planes;
 mod stall;
 #[cfg(feature = "diagnostics")]
